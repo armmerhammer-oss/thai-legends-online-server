@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: thai-legends-online-server
+    runtime: node
+    plan: free
+    buildCommand: node -v
+    startCommand: node server_gateway.mjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: SPAWN_GODOT_SERVER
+        value: "0"
+      - key: DATA_DIR
+        value: /tmp/tlo-data

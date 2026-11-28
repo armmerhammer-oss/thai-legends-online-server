@@ -1,0 +1,13 @@
+{
+  "name": "thai-legends-online-server",
+  "version": "1.0.0",
+  "description": "Thai Legends Online - Cloud Auth, Account & Server List Gateway",
+  "type": "module",
+  "main": "server_gateway.mjs",
+  "scripts": {
+    "start": "node server_gateway.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
