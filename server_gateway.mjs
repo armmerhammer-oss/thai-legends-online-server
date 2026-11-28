@@ -18,8 +18,101 @@ const ACCOUNTS_PATH = path.join(DATA_DIR, "accounts.json");
 const SECRET_KEY_PATH = path.join(DATA_DIR, "secret.key");
 const ENABLE_GAME_SPAWN = process.env.SPAWN_GODOT_SERVER !== "0" && Boolean(GODOT_BIN);
 const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+const GOOGLE_CLIENT_SECRET = String(process.env.GOOGLE_CLIENT_SECRET || "").trim();
 const REQUIRE_ADMIN_APPROVAL = process.env.REQUIRE_ADMIN_APPROVAL === "1";
 const ADMIN_KEY = String(process.env.ADMIN_KEY || "thai-legends-admin-2026");
+
+const pendingGoogleAuth = new Map();
+const GOOGLE_STATE_RE = /^[a-zA-Z0-9_-]{12,64}$/;
+
+function prunePendingGoogleAuth() {
+  const now = Date.now();
+  for (const [k, v] of pendingGoogleAuth.entries()) {
+    if (!v || now > Number(v.expiresAt || 0)) {
+      pendingGoogleAuth.delete(k);
+    }
+  }
+}
+
+function resolveRequestOrigin(req) {
+  const fwdProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+  const host = String(req.headers.host || `localhost:${PORT}`);
+  const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+  const proto = fwdProto || (isLocal ? "http" : "https");
+  return `${proto}://${host}`;
+}
+
+function renderGoogleResultHtml(ok, title, detail) {
+  const badgeBg = ok ? "#143622" : "#3b1219";
+  const badgeColor = ok ? "#6ee7b7" : "#fda4af";
+  const badgeBorder = ok ? "#10b981" : "#f43f5e";
+  const badgeText = ok ? "เข้าสู่ระบบสำเร็จ" : "ไม่สามารถเข้าสู่ระบบได้";
+  const autoCloseScript = ok ? `<script>setTimeout(() => { try { window.close(); } catch {} }, 1200);</script>` : "";
+  return `<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(title)} · Thai Legends Online</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0d0a08; color:#f7edd4; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
+    .card { max-width:480px; width:100%; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:24px 28px; box-shadow:0 20px 60px rgba(0,0,0,.6); text-align:center; }
+    .badge { display:inline-block; padding:4px 12px; border-radius:999px; background:${badgeBg}; color:${badgeColor}; border:1px solid ${badgeBorder}; font-size:12px; font-weight:600; margin-bottom:14px; }
+    h1 { margin:0 0 10px; font-size:20px; color:#fde68a; }
+    p { line-height:1.6; color:#dfd4be; font-size:14px; margin:0 0 18px; }
+    button { padding:10px 18px; border-radius:8px; background:#b45309; color:#fff8e0; border:1px solid #f59e0b; font-weight:600; font-size:14px; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${badgeText}</div>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(detail)}</p>
+    <button onclick="window.close()">ปิดหน้าต่างนี้</button>
+  </div>
+  ${autoCloseScript}
+</body>
+</html>`;
+}
+
+function upsertGoogleAccount(payload) {
+  const sub = String(payload && payload.sub || "").trim();
+  if (!sub) {
+    return { ok: false, status: 400, error: "ไม่พบรหัสผู้ใช้ Google (sub)" };
+  }
+  const db = readAccountsDb();
+  const key = `google_${sub.toLowerCase()}`;
+  if (!db.accounts[key]) {
+    const emailRaw = String(payload.email || "");
+    const sanitized = emailRaw.split("@")[0].replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 16);
+    const displayHandle = sanitized || `g_${sub.slice(0, 10)}`;
+    db.accounts[key] = {
+      id: crypto.randomUUID(),
+      username: displayHandle,
+      recovery_hint: emailRaw.toLowerCase(),
+      auth_provider: "google",
+      status: REQUIRE_ADMIN_APPROVAL ? "pending" : "active",
+      created_at: new Date().toISOString(),
+      characters: [],
+    };
+    writeAccountsDb(db);
+  }
+  const acc = db.accounts[key];
+  if (acc.status === "pending") {
+    return { ok: false, status: 403, error: "บัญชี Google นี้อยู่ระหว่างรอแอดมินอนุมัติ (/admin)" };
+  }
+  if (acc.status === "banned") {
+    return { ok: false, status: 403, error: "บัญชี Google นี้ถูกระงับการใช้งาน" };
+  }
+  const token = signToken({ sub: key, id: acc.id, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
+  return {
+    ok: true,
+    status: 200,
+    token,
+    account: { id: acc.id, username: acc.username, status: acc.status || "active" },
+    characters: Array.isArray(acc.characters) ? acc.characters : [],
+  };
+}
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -407,9 +500,155 @@ const server = http.createServer(async (req, res) => {
   if (urlPath === "/api/auth/config" && req.method === "GET") {
     jsonResponse(res, 200, {
       ok: true,
-      googleEnabled: Boolean(GOOGLE_CLIENT_ID),
+      googleEnabled: Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
       googleClientId: GOOGLE_CLIENT_ID,
       requireApproval: REQUIRE_ADMIN_APPROVAL,
+    });
+    return;
+  }
+
+  if (urlPath === "/auth/google/start" && req.method === "GET") {
+    const state = String(fullUrl.searchParams.get("state") || "").trim();
+    if (!GOOGLE_STATE_RE.test(state)) {
+      htmlResponse(res, 400, renderGoogleResultHtml(false, "คำขอไม่ถูกต้อง", "รหัส state สำหรับเชื่อมต่อ Google ไม่ถูกต้อง กรุณากดจากในเกมใหม่อีกครั้ง"));
+      return;
+    }
+    prunePendingGoogleAuth();
+    if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+      pendingGoogleAuth.set(state, {
+        pending: false,
+        ok: false,
+        error: "ยังไม่ได้ตั้งค่า GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET บนเซิร์ฟเวอร์ Render",
+        expiresAt: Date.now() + 120_000,
+      });
+      htmlResponse(res, 501, renderGoogleResultHtml(false, "ยังไม่เปิดใช้งาน Google Login", "เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า GOOGLE_CLIENT_ID หรือ GOOGLE_CLIENT_SECRET กรุณากลับไปสมัครด้วยไอดีและรหัสผ่านในเกมก่อนครับ"));
+      return;
+    }
+    pendingGoogleAuth.set(state, { pending: true, ok: true, expiresAt: Date.now() + 5 * 60_000 });
+    const redirectUri = `${resolveRequestOrigin(req)}/auth/google/callback`;
+    const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    authUrl.searchParams.set("client_id", GOOGLE_CLIENT_ID);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("scope", "openid email profile");
+    authUrl.searchParams.set("state", state);
+    authUrl.searchParams.set("prompt", "select_account");
+    res.writeHead(302, { Location: authUrl.toString(), "Cache-Control": "no-store" });
+    res.end();
+    return;
+  }
+
+  if (urlPath === "/auth/google/callback" && req.method === "GET") {
+    const code = String(fullUrl.searchParams.get("code") || "").trim();
+    const state = String(fullUrl.searchParams.get("state") || "").trim();
+    const oauthErr = String(fullUrl.searchParams.get("error") || "").trim();
+    prunePendingGoogleAuth();
+    const validState = GOOGLE_STATE_RE.test(state);
+    if (oauthErr || !code || !validState) {
+      const msg = oauthErr === "access_denied" ? "ยกเลิกการเข้าสู่ระบบด้วย Google" : "ยืนยันตัวตนกับ Google ไม่สำเร็จ";
+      if (validState) {
+        pendingGoogleAuth.set(state, { pending: false, ok: false, error: msg, expiresAt: Date.now() + 120_000 });
+      }
+      htmlResponse(res, 400, renderGoogleResultHtml(false, "เข้าสู่ระบบด้วย Google ไม่สำเร็จ", `${msg} สามารถปิดหน้านี้และกลับไปที่เกมได้`));
+      return;
+    }
+    try {
+      const redirectUri = `${resolveRequestOrigin(req)}/auth/google/callback`;
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: GOOGLE_CLIENT_ID,
+          client_secret: GOOGLE_CLIENT_SECRET,
+          redirect_uri: redirectUri,
+          grant_type: "authorization_code",
+        }).toString(),
+      });
+      const tokenData = await tokenRes.json();
+      if (!tokenRes.ok || (!tokenData.id_token && !tokenData.access_token)) {
+        const msg = "แลกเปลี่ยนโทเคนกับ Google ไม่สำเร็จ";
+        pendingGoogleAuth.set(state, { pending: false, ok: false, error: msg, expiresAt: Date.now() + 120_000 });
+        htmlResponse(res, 401, renderGoogleResultHtml(false, "ยืนยันตัวตนไม่สำเร็จ", msg));
+        return;
+      }
+      let payload = null;
+      if (tokenData.id_token) {
+        const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(tokenData.id_token))}`);
+        if (verifyRes.ok) {
+          payload = await verifyRes.json();
+          if (payload.aud !== GOOGLE_CLIENT_ID) {
+            payload = null;
+          }
+        }
+      } else if (tokenData.access_token) {
+        const userRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+          headers: { Authorization: `Bearer ${String(tokenData.access_token)}` },
+        });
+        if (userRes.ok) {
+          payload = await userRes.json();
+        }
+      }
+      if (!payload || !payload.sub) {
+        const msg = "ตรวจสอบข้อมูลบัญชี Google ไม่สำเร็จ";
+        pendingGoogleAuth.set(state, { pending: false, ok: false, error: msg, expiresAt: Date.now() + 120_000 });
+        htmlResponse(res, 401, renderGoogleResultHtml(false, "ยืนยันตัวตนไม่สำเร็จ", msg));
+        return;
+      }
+      const result = upsertGoogleAccount(payload);
+      if (!result.ok) {
+        pendingGoogleAuth.set(state, { pending: false, ok: false, error: result.error, expiresAt: Date.now() + 120_000 });
+        htmlResponse(res, result.status || 403, renderGoogleResultHtml(false, "ไม่สามารถเข้าเล่นได้", result.error));
+        return;
+      }
+      pendingGoogleAuth.set(state, {
+        pending: false,
+        ok: true,
+        token: result.token,
+        account: result.account,
+        characters: result.characters,
+        expiresAt: Date.now() + 5 * 60_000,
+      });
+      htmlResponse(
+        res,
+        200,
+        renderGoogleResultHtml(
+          true,
+          "เข้าสู่ระบบด้วย Google สำเร็จ!",
+          `ยินดีต้อนรับ ${result.account.username} — กลับไปที่หน้าต่างเกมได้เลย (หน้าต่างนี้จะปิดอัตโนมัติ)`
+        )
+      );
+    } catch (err) {
+      pendingGoogleAuth.set(state, { pending: false, ok: false, error: err.message, expiresAt: Date.now() + 120_000 });
+      htmlResponse(res, 500, renderGoogleResultHtml(false, "เกิดข้อผิดพลาด", err.message));
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auth/google/poll" && req.method === "GET") {
+    const state = String(fullUrl.searchParams.get("state") || "").trim();
+    if (!GOOGLE_STATE_RE.test(state)) {
+      jsonResponse(res, 400, { ok: false, pending: false, error: "Invalid state" });
+      return;
+    }
+    prunePendingGoogleAuth();
+    const entry = pendingGoogleAuth.get(state);
+    if (!entry) {
+      jsonResponse(res, 200, { ok: false, pending: false, expired: true, error: "หมดเวลาการเชื่อมต่อ Google กรุณากดลองใหม่อีกครั้ง" });
+      return;
+    }
+    if (entry.pending) {
+      jsonResponse(res, 200, { ok: true, pending: true });
+      return;
+    }
+    pendingGoogleAuth.delete(state);
+    jsonResponse(res, 200, {
+      ok: Boolean(entry.ok),
+      pending: false,
+      token: entry.token || "",
+      account: entry.account || null,
+      characters: Array.isArray(entry.characters) ? entry.characters : [],
+      error: entry.error || "",
     });
     return;
   }
@@ -564,32 +803,16 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(res, 401, { ok: false, error: "Google Client ID ไม่ตรงกับเซิร์ฟเวอร์" });
         return;
       }
-      const db = readAccountsDb();
-      const key = `google_${String(payload.sub || "").toLowerCase()}`;
-      if (!db.accounts[key]) {
-        const displayHandle = String(payload.email || key).split("@")[0].replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 16) || key.slice(0, 14);
-        db.accounts[key] = {
-          id: crypto.randomUUID(),
-          username: displayHandle,
-          recovery_hint: String(payload.email || "").toLowerCase(),
-          auth_provider: "google",
-          status: REQUIRE_ADMIN_APPROVAL ? "pending" : "active",
-          created_at: new Date().toISOString(),
-          characters: [],
-        };
-        writeAccountsDb(db);
-      }
-      const acc = db.accounts[key];
-      if (acc.status === "pending") {
-        jsonResponse(res, 403, { ok: false, error: "บัญชี Google นี้อยู่ระหว่างรอแอดมินอนุมัติ (/admin)" });
+      const result = upsertGoogleAccount(payload);
+      if (!result.ok) {
+        jsonResponse(res, result.status || 403, { ok: false, error: result.error });
         return;
       }
-      const token = signToken({ sub: key, id: acc.id, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
       jsonResponse(res, 200, {
         ok: true,
-        token,
-        account: { id: acc.id, username: acc.username, status: acc.status || "active" },
-        characters: Array.isArray(acc.characters) ? acc.characters : [],
+        token: result.token,
+        account: result.account,
+        characters: result.characters,
       });
     } catch (err) {
       jsonResponse(res, 400, { ok: false, error: err.message });
@@ -618,7 +841,7 @@ const server = http.createServer(async (req, res) => {
       const uname = String(body.username || "").trim().toLowerCase();
       const action = String(body.action || "");
       const db = readAccountsDb();
-      const acc = db.accounts[uname];
+      const acc = db.accounts[uname] || Object.values(db.accounts).find((a) => String(a.username || "").toLowerCase() === uname);
       if (!acc) {
         jsonResponse(res, 404, { ok: false, error: "ไม่พบผู้ใช้" });
         return;
