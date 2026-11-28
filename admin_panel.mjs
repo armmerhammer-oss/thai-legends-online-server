@@ -51,7 +51,7 @@ export const GM_ITEM_CATALOG = [
 ];
 
 export const GM_TELEPORT_ZONES = [
-  { id: "village_square", name: "ลานกลางหมู่บ้านศิลา", x: 0, y: 2.0, z: 0 },
+  { id: "village_square", name: "ลานกลางหมู่บ้านศิลา", x: 606, y: 1.5, z: -96 },
   { id: "night_market", name: "ตลาดกลางคืน", x: 60, y: 1.5, z: 140 },
   { id: "downtown_clocktower", name: "หอนาฬิกาใจกลางเมือง", x: -260, y: 1.5, z: 96 },
   { id: "wat_hill", name: "วัดบนยอดเขา", x: 450, y: 2.2, z: -485 },

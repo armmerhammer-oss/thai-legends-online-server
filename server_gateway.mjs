@@ -28,6 +28,14 @@ const PUBLIC_BASE_URL = String(process.env.PUBLIC_BASE_URL || "").trim().replace
 
 const ALLOWED_HERO_CLASSES = new Set(["muaythai", "swordsman", "archer", "mage"]);
 const ALLOWED_SERVER_IDS = new Set(["suwannaphum", "himmapan", "local"]);
+const ADMIN_ONLY_GM_ACTIONS = new Set([
+  "delete",
+  "reset_password",
+  "set_role",
+  "block_ip",
+  "unblock_ip",
+  "clear_broadcasts",
+]);
 const VALID_ITEM_IDS = new Set(GM_ITEM_CATALOG.map((it) => it.id));
 const ZONE_MAP = new Map(GM_TELEPORT_ZONES.map((z) => [z.id, z]));
 const ALLOWED_EXACT_ORIGINS = new Set([
@@ -724,6 +732,255 @@ function sendRateLimited(req, res, retryAfterSec, clientIp, label, isAdminRoute 
   jsonResponse(req, res, 429, { ok: false, error: `ส่งคำขอถี่เกินไป กรุณารออีก ${retryAfterSec} วินาที` }, { "Retry-After": String(retryAfterSec), "Cache-Control": "no-store" }, isAdminRoute);
 }
 
+function executeGmAction({ action, body, clientIp, actorLabel, allowAdminOnly }) {
+  const act = String(action || "").trim();
+  if (!allowAdminOnly && ADMIN_ONLY_GM_ACTIONS.has(act)) {
+    return { status: 403, payload: { ok: false, error: "คำสั่งนี้ใช้ได้เฉพาะหน้าเว็บ /admin เท่านั้น" } };
+  }
+  const db = readAccountsDb();
+  const st = readServerState();
+  const tag = actorLabel ? `[${actorLabel}] ` : "";
+
+  const findAccount = () => {
+    const dbKeyInput = String(body.account_key || "").trim().toLowerCase();
+    const uname = String(body.username || "").trim().toLowerCase();
+    let resolvedKey = db.accounts[dbKeyInput] ? dbKeyInput : (db.accounts[uname] ? uname : "");
+    if (!resolvedKey && uname) {
+      const found = Object.entries(db.accounts).find(([, a]) => String(a && a.username || "").toLowerCase() === uname);
+      if (found) resolvedKey = found[0];
+    }
+    return { resolvedKey, acc: resolvedKey ? db.accounts[resolvedKey] : null };
+  };
+
+  if (act === "broadcast") {
+    const msg = String(body.message || "").trim().slice(0, 220);
+    const level = ["gold", "event", "urgent"].includes(String(body.level)) ? String(body.level) : "gold";
+    if (!msg) return { status: 400, payload: { ok: false, error: "กรุณากรอกข้อความประกาศ" } };
+    st.broadcasts.push({ id: crypto.randomBytes(6).toString("hex"), level, message: msg, created_at: new Date().toISOString() });
+    st.broadcasts = st.broadcasts.slice(-20);
+    writeServerState(st);
+    recordGmAudit("broadcast", "ALL", `${tag}[${level}] ${msg}`);
+    return { status: 200, payload: { ok: true, message: "ส่งประกาศเข้าเซิร์ฟเวอร์เรียบร้อยแล้ว!" } };
+  }
+
+  if (act === "clear_broadcasts") {
+    st.broadcasts = [];
+    writeServerState(st);
+    recordGmAudit("clear_broadcasts", "ALL", `${tag}Cleared broadcast history`);
+    return { status: 200, payload: { ok: true, message: "ล้างประวัติประกาศแล้ว" } };
+  }
+
+  if (act === "update_server_settings") {
+    if (body.maintenance !== undefined) st.maintenance = Boolean(body.maintenance);
+    if (body.maintenance_message !== undefined) st.maintenance_message = String(body.maintenance_message).slice(0, 200);
+    if (body.require_approval !== undefined) st.require_approval = Boolean(body.require_approval);
+    if (body.motd !== undefined) st.motd = String(body.motd).slice(0, 200);
+    if (body.event_name !== undefined) st.event_name = String(body.event_name).slice(0, 80);
+    if (body.exp_rate !== undefined && Number.isFinite(Number(body.exp_rate))) st.exp_rate = Math.min(10, Math.max(0.5, Number(body.exp_rate)));
+    if (body.drop_rate !== undefined && Number.isFinite(Number(body.drop_rate))) st.drop_rate = Math.min(10, Math.max(0.5, Number(body.drop_rate)));
+    writeServerState(st);
+    recordGmAudit("update_server_settings", "SERVER", `${tag}maint=${st.maintenance} exp=${st.exp_rate} drop=${st.drop_rate} approval=${st.require_approval}`);
+    return { status: 200, payload: { ok: true, message: "บันทึกการตั้งค่าเซิร์ฟเวอร์เรียบร้อย!" } };
+  }
+
+  if (act === "send_mail") {
+    const target = String(body.target || "").trim();
+    const title = String(body.title || "ของขวัญจาก GM").trim().slice(0, 60);
+    const message = String(body.message || "").trim().slice(0, 200);
+    const gold = Math.min(100000000, Math.max(0, Math.trunc(Number(body.gold || 0))));
+    const diamonds = Math.min(1000000, Math.max(0, Math.trunc(Number(body.diamonds || 0))));
+    const exp = Math.min(10000000, Math.max(0, Math.trunc(Number(body.exp || 0))));
+    const vip_days = Math.min(365, Math.max(0, Math.trunc(Number(body.vip_days || 0))));
+    const item_id = String(body.item_id || "").trim();
+    const item_qty = Math.min(99, Math.max(1, Math.trunc(Number(body.item_qty || 1))));
+    if (item_id && !VALID_ITEM_IDS.has(item_id)) {
+      return { status: 400, payload: { ok: false, error: "รหัสไอเทมไม่อยู่ในแคตตาล็อก" } };
+    }
+    const items = item_id ? [{ item_id, qty: item_qty }] : [];
+    let recipients = [];
+    if (target === "__ALL__") {
+      recipients = Object.values(db.accounts);
+    } else {
+      const acc = db.accounts[target.toLowerCase()];
+      if (!acc) return { status: 404, payload: { ok: false, error: "ไม่พบบัญชีผู้รับ" } };
+      recipients = [acc];
+    }
+    for (const rAcc of recipients) {
+      if (!Array.isArray(rAcc.mailbox)) rAcc.mailbox = [];
+      rAcc.mailbox.push({
+        id: crypto.randomBytes(8).toString("hex"),
+        title,
+        message,
+        gold,
+        diamonds,
+        exp,
+        vip_days,
+        items,
+        created_at: new Date().toISOString(),
+        claimed: false,
+      });
+    }
+    writeAccountsDb(db);
+    recordGmAudit("send_mail", target, `${tag}${title} (gold=${gold}, diamonds=${diamonds}, exp=${exp}, vip=${vip_days}, item=${item_id}x${item_qty})`);
+    return { status: 200, payload: { ok: true, message: `ส่งจดหมาย GM ถึง ${recipients.length} บัญชีสำเร็จ!` } };
+  }
+
+  if (act === "create_gift_code") {
+    const code = String(body.code || "").trim().toUpperCase();
+    if (!GIFT_CODE_RE.test(code)) return { status: 400, payload: { ok: false, error: "โค้ดต้องเป็น A-Z, 0-9 หรือ _ ยาว 3–24 ตัว" } };
+    const item_id = String(body.item_id || "").trim();
+    if (item_id && !VALID_ITEM_IDS.has(item_id)) return { status: 400, payload: { ok: false, error: "ไอเทมไม่ถูกต้อง" } };
+    st.gift_codes[code] = {
+      code,
+      max_uses: Math.min(100000, Math.max(1, Math.trunc(Number(body.max_uses || 100)))),
+      used_count: 0,
+      redeemed_by: [],
+      gold: Math.min(10000000, Math.max(0, Math.trunc(Number(body.gold || 0)))),
+      diamonds: Math.min(100000, Math.max(0, Math.trunc(Number(body.diamonds || 0)))),
+      vip_days: Math.min(365, Math.max(0, Math.trunc(Number(body.vip_days || 0)))),
+      item_id,
+      item_qty: Math.min(99, Math.max(1, Math.trunc(Number(body.item_qty || 1)))),
+      active: true,
+      created_at: new Date().toISOString(),
+    };
+    writeServerState(st);
+    recordGmAudit("create_gift_code", code, `${tag}max=${st.gift_codes[code].max_uses}`);
+    return { status: 200, payload: { ok: true, message: `สร้างโค้ด ${code} สำเร็จ!` } };
+  }
+
+  if (act === "toggle_gift_code") {
+    const code = String(body.code || "").trim().toUpperCase();
+    if (!st.gift_codes[code]) return { status: 404, payload: { ok: false, error: "ไม่พบโค้ด" } };
+    st.gift_codes[code].active = !st.gift_codes[code].active;
+    writeServerState(st);
+    recordGmAudit("toggle_gift_code", code, `${tag}active=${st.gift_codes[code].active}`);
+    return { status: 200, payload: { ok: true, message: `อัปเดตสถานะโค้ด ${code} แล้ว` } };
+  }
+
+  if (act === "delete_gift_code") {
+    const code = String(body.code || "").trim().toUpperCase();
+    delete st.gift_codes[code];
+    writeServerState(st);
+    recordGmAudit("delete_gift_code", code, `${tag}Deleted`);
+    return { status: 200, payload: { ok: true, message: `ลบโค้ด ${code} แล้ว` } };
+  }
+
+  if (act === "send_gm_chat") {
+    const message = String(body.message || "").trim().slice(0, 180);
+    if (!message) return { status: 400, payload: { ok: false, error: "ข้อความว่าง" } };
+    st.chat_log.unshift({ id: crypto.randomBytes(6).toString("hex"), channel: "gm", sender: "[GM]", message, created_at: new Date().toISOString() });
+    st.chat_log = st.chat_log.slice(0, 100);
+    writeServerState(st);
+    for (const acc of Object.values(db.accounts)) {
+      if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
+      acc.pending_commands.push({ id: crypto.randomBytes(6).toString("hex"), type: "gm_chat", payload: { message }, created_at: new Date().toISOString() });
+      acc.pending_commands = acc.pending_commands.slice(-20);
+    }
+    writeAccountsDb(db);
+    recordGmAudit("send_gm_chat", "ALL", `${tag}${message}`);
+    return { status: 200, payload: { ok: true, message: "ส่งข้อความ [GM] เข้าแชทโลกแล้ว!" } };
+  }
+
+  if (act === "block_ip") {
+    const ip = String(body.ip || "").trim().slice(0, 64);
+    if (!ip || ip === clientIp) return { status: 400, payload: { ok: false, error: "IP ไม่ถูกต้องหรือไม่สามารถบล็อก IP ตัวเองได้" } };
+    if (!st.ip_blacklist.includes(ip)) st.ip_blacklist.push(ip);
+    writeServerState(st);
+    recordGmAudit("block_ip", ip, `${tag}Added to IP blacklist`);
+    return { status: 200, payload: { ok: true, message: `บล็อก IP ${ip} เรียบร้อย` } };
+  }
+
+  if (act === "unblock_ip") {
+    const ip = String(body.ip || "").trim();
+    st.ip_blacklist = st.ip_blacklist.filter((x) => x !== ip);
+    writeServerState(st);
+    recordGmAudit("unblock_ip", ip, `${tag}Removed from IP blacklist`);
+    return { status: 200, payload: { ok: true, message: `ปลดบล็อก IP ${ip} แล้ว` } };
+  }
+
+  const { resolvedKey, acc } = findAccount();
+  if (!acc) return { status: 404, payload: { ok: false, error: "ไม่พบผู้ใช้" } };
+
+  if (act === "approve" || act === "unban") {
+    acc.status = "active";
+    acc.ban_reason = "";
+    acc.ban_until = 0;
+    recordGmAudit(act, acc.username, `${tag}Account activated`);
+  } else if (act === "ban") {
+    const reason = String(body.reason || "ละเมิดกฎเซิร์ฟเวอร์").trim().slice(0, 120);
+    const hrs = Math.max(0, Number(body.duration_hours || 0));
+    acc.status = "banned";
+    acc.ban_reason = reason;
+    acc.ban_until = hrs > 0 ? Date.now() + hrs * 3600_000 : 0;
+    acc.token_version = Number(acc.token_version || 1) + 1;
+    recordGmAudit("ban", acc.username, `${tag}${reason} (${hrs > 0 ? hrs + "h" : "ถาวร"})`);
+  } else if (act === "mute") {
+    const mins = Math.max(1, Math.trunc(Number(body.duration_minutes || 30)));
+    acc.mute_until = Date.now() + mins * 60_000;
+    recordGmAudit("mute", acc.username, `${tag}${mins} minutes`);
+  } else if (act === "unmute") {
+    acc.mute_until = 0;
+    recordGmAudit("unmute", acc.username, `${tag}Chat unmuted`);
+  } else if (act === "set_role") {
+    acc.role = body.role === "gm" ? "gm" : "player";
+    recordGmAudit("set_role", acc.username, `${tag}role=${acc.role}`);
+  } else if (act === "revoke_sessions") {
+    acc.token_version = Number(acc.token_version || 1) + 1;
+    recordGmAudit("revoke_sessions", acc.username, `${tag}Session kicked`);
+  } else if (act === "reset_password") {
+    const npw = String(body.new_password || "");
+    if (npw.length < 4 || npw.length > 64) return { status: 400, payload: { ok: false, error: "รหัสผ่านใหม่ต้องยาว 4–64 ตัวอักษร" } };
+    acc.password_hash = hashPassword(npw);
+    acc.token_version = Number(acc.token_version || 1) + 1;
+    recordGmAudit("reset_password", acc.username, `${tag}Password reset by GM`);
+  } else if (act === "edit_character") {
+    const slotIdx = Number(body.slot_index);
+    if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 2) return { status: 400, payload: { ok: false, error: "ช่องตัวละครไม่ถูกต้อง" } };
+    const chars = Array.isArray(acc.characters) ? acc.characters : [];
+    const slot = chars.find((c) => Number(c.slot_index) === slotIdx);
+    if (!slot) return { status: 404, payload: { ok: false, error: "ไม่พบตัวละครในช่องนี้" } };
+    const newName = String(body.display_name || slot.display_name).replace(/[\x00-\x1f\x7f<>]/g, "").trim().slice(0, 20);
+    const newCls = ALLOWED_HERO_CLASSES.has(String(body.hero_class || "").toLowerCase()) ? String(body.hero_class).toLowerCase() : slot.hero_class;
+    const newLevel = Math.min(60, Math.max(1, Math.trunc(Number(body.level || slot.level || 1))));
+    const newGold = Math.min(999999999, Math.max(0, Math.trunc(Number(body.gold ?? slot.gold ?? 500))));
+    const newDiamonds = Math.min(99999999, Math.max(0, Math.trunc(Number(body.diamonds ?? 0))));
+    if (newName.length >= 2) slot.display_name = newName;
+    slot.hero_class = newCls;
+    slot.level = newLevel;
+    slot.gold = newGold;
+    slot.updated_at = new Date().toISOString();
+    if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
+    acc.pending_commands.push({
+      id: crypto.randomBytes(6).toString("hex"),
+      type: "apply_gm_edit",
+      payload: { slot_index: slotIdx, display_name: slot.display_name, hero_class: newCls, level: newLevel, gold: newGold, diamonds: newDiamonds },
+      created_at: new Date().toISOString(),
+    });
+    recordGmAudit("edit_character", `${acc.username}#slot${slotIdx}`, `${tag}name=${slot.display_name} lv=${newLevel} gold=${newGold} dia=${newDiamonds}`);
+  } else if (act === "teleport_player") {
+    const z = ZONE_MAP.get(String(body.zone_id || ""));
+    if (!z) return { status: 400, payload: { ok: false, error: "ไม่พบจุดวาร์ป" } };
+    if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
+    acc.pending_commands.push({
+      id: crypto.randomBytes(6).toString("hex"),
+      type: "teleport",
+      payload: { zone_id: z.id, zone_name: z.name, x: z.x, y: z.y, z: z.z },
+      created_at: new Date().toISOString(),
+    });
+    recordGmAudit("teleport_player", acc.username, `${tag}${z.name} (${z.x}, ${z.z})`);
+  } else if (act === "delete") {
+    delete db.accounts[resolvedKey];
+    writeAccountsDb(db);
+    recordGmAudit("delete_account", acc.username, `${tag}Account permanently deleted`);
+    return { status: 200, payload: { ok: true, message: `ลบบัญชี ${acc.username} สำเร็จ` } };
+  } else {
+    return { status: 400, payload: { ok: false, error: "คำสั่งไม่ถูกต้อง" } };
+  }
+
+  writeAccountsDb(db);
+  return { status: 200, payload: { ok: true, message: `อัปเดตบัญชี ${acc.username} (${act}) สำเร็จ` } };
+}
+
 const server = http.createServer(async (req, res) => {
   const fullUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const urlPath = fullUrl.pathname;
@@ -1417,264 +1674,123 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const body = await readJsonBody(req);
-      const action = String(body.action || "").trim();
-      const db = readAccountsDb();
-      const st = readServerState();
-
-      const findAccount = () => {
-        const dbKeyInput = String(body.account_key || "").trim().toLowerCase();
-        const uname = String(body.username || "").trim().toLowerCase();
-        let resolvedKey = db.accounts[dbKeyInput] ? dbKeyInput : (db.accounts[uname] ? uname : "");
-        if (!resolvedKey && uname) {
-          const found = Object.entries(db.accounts).find(([, a]) => String(a && a.username || "").toLowerCase() === uname);
-          if (found) resolvedKey = found[0];
-        }
-        return { resolvedKey, acc: resolvedKey ? db.accounts[resolvedKey] : null };
-      };
-
-      // Server-wide actions
-      if (action === "broadcast") {
-        const msg = String(body.message || "").trim().slice(0, 220);
-        const level = ["gold", "event", "urgent"].includes(String(body.level)) ? String(body.level) : "gold";
-        if (!msg) { jsonResponse(req, res, 400, { ok: false, error: "กรุณากรอกข้อความประกาศ" }, {}, true); return; }
-        st.broadcasts.push({ id: crypto.randomBytes(6).toString("hex"), level, message: msg, created_at: new Date().toISOString() });
-        st.broadcasts = st.broadcasts.slice(-20);
-        writeServerState(st);
-        recordGmAudit("broadcast", "ALL", `[${level}] ${msg}`);
-        jsonResponse(req, res, 200, { ok: true, message: "ส่งประกาศเข้าเซิร์ฟเวอร์เรียบร้อยแล้ว!" }, {}, true);
-        return;
-      }
-
-      if (action === "clear_broadcasts") {
-        st.broadcasts = [];
-        writeServerState(st);
-        recordGmAudit("clear_broadcasts", "ALL", "Cleared broadcast history");
-        jsonResponse(req, res, 200, { ok: true, message: "ล้างประวัติประกาศแล้ว" }, {}, true);
-        return;
-      }
-
-      if (action === "update_server_settings") {
-        if (body.maintenance !== undefined) st.maintenance = Boolean(body.maintenance);
-        if (body.maintenance_message !== undefined) st.maintenance_message = String(body.maintenance_message).slice(0, 200);
-        if (body.require_approval !== undefined) st.require_approval = Boolean(body.require_approval);
-        if (body.motd !== undefined) st.motd = String(body.motd).slice(0, 200);
-        if (body.event_name !== undefined) st.event_name = String(body.event_name).slice(0, 80);
-        if (body.exp_rate !== undefined && Number.isFinite(Number(body.exp_rate))) st.exp_rate = Math.min(10, Math.max(0.5, Number(body.exp_rate)));
-        if (body.drop_rate !== undefined && Number.isFinite(Number(body.drop_rate))) st.drop_rate = Math.min(10, Math.max(0.5, Number(body.drop_rate)));
-        writeServerState(st);
-        recordGmAudit("update_server_settings", "SERVER", `maint=${st.maintenance} exp=${st.exp_rate} drop=${st.drop_rate} approval=${st.require_approval}`);
-        jsonResponse(req, res, 200, { ok: true, message: "บันทึกการตั้งค่าเซิร์ฟเวอร์เรียบร้อย!" }, {}, true);
-        return;
-      }
-
-      if (action === "send_mail") {
-        const target = String(body.target || "").trim();
-        const title = String(body.title || "ของขวัญจาก GM").trim().slice(0, 60);
-        const message = String(body.message || "").trim().slice(0, 200);
-        const gold = Math.min(100000000, Math.max(0, Math.trunc(Number(body.gold || 0))));
-        const diamonds = Math.min(1000000, Math.max(0, Math.trunc(Number(body.diamonds || 0))));
-        const exp = Math.min(10000000, Math.max(0, Math.trunc(Number(body.exp || 0))));
-        const vip_days = Math.min(365, Math.max(0, Math.trunc(Number(body.vip_days || 0))));
-        const item_id = String(body.item_id || "").trim();
-        const item_qty = Math.min(99, Math.max(1, Math.trunc(Number(body.item_qty || 1))));
-        if (item_id && !VALID_ITEM_IDS.has(item_id)) {
-          jsonResponse(req, res, 400, { ok: false, error: "รหัสไอเทมไม่อยู่ในแคตตาล็อก" }, {}, true);
-          return;
-        }
-        const items = item_id ? [{ item_id, qty: item_qty }] : [];
-        let recipients = [];
-        if (target === "__ALL__") {
-          recipients = Object.values(db.accounts);
-        } else {
-          const acc = db.accounts[target.toLowerCase()];
-          if (!acc) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบบัญชีผู้รับ" }, {}, true); return; }
-          recipients = [acc];
-        }
-        for (const rAcc of recipients) {
-          if (!Array.isArray(rAcc.mailbox)) rAcc.mailbox = [];
-          rAcc.mailbox.push({
-            id: crypto.randomBytes(8).toString("hex"),
-            title,
-            message,
-            gold,
-            diamonds,
-            exp,
-            vip_days,
-            items,
-            created_at: new Date().toISOString(),
-            claimed: false,
-          });
-        }
-        writeAccountsDb(db);
-        recordGmAudit("send_mail", target, `${title} (gold=${gold}, diamonds=${diamonds}, exp=${exp}, vip=${vip_days}, item=${item_id}x${item_qty})`);
-        jsonResponse(req, res, 200, { ok: true, message: `ส่งจดหมาย GM ถึง ${recipients.length} บัญชีสำเร็จ!` }, {}, true);
-        return;
-      }
-
-      if (action === "create_gift_code") {
-        const code = String(body.code || "").trim().toUpperCase();
-        if (!GIFT_CODE_RE.test(code)) { jsonResponse(req, res, 400, { ok: false, error: "โค้ดต้องเป็น A-Z, 0-9 หรือ _ ยาว 3–24 ตัว" }, {}, true); return; }
-        const item_id = String(body.item_id || "").trim();
-        if (item_id && !VALID_ITEM_IDS.has(item_id)) { jsonResponse(req, res, 400, { ok: false, error: "ไอเทมไม่ถูกต้อง" }, {}, true); return; }
-        st.gift_codes[code] = {
-          code,
-          max_uses: Math.min(100000, Math.max(1, Math.trunc(Number(body.max_uses || 100)))),
-          used_count: 0,
-          redeemed_by: [],
-          gold: Math.min(10000000, Math.max(0, Math.trunc(Number(body.gold || 0)))),
-          diamonds: Math.min(100000, Math.max(0, Math.trunc(Number(body.diamonds || 0)))),
-          vip_days: Math.min(365, Math.max(0, Math.trunc(Number(body.vip_days || 0)))),
-          item_id,
-          item_qty: Math.min(99, Math.max(1, Math.trunc(Number(body.item_qty || 1)))),
-          active: true,
-          created_at: new Date().toISOString(),
-        };
-        writeServerState(st);
-        recordGmAudit("create_gift_code", code, `max=${st.gift_codes[code].max_uses}`);
-        jsonResponse(req, res, 200, { ok: true, message: `สร้างโค้ด ${code} สำเร็จ!` }, {}, true);
-        return;
-      }
-
-      if (action === "toggle_gift_code") {
-        const code = String(body.code || "").trim().toUpperCase();
-        if (!st.gift_codes[code]) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบโค้ด" }, {}, true); return; }
-        st.gift_codes[code].active = !st.gift_codes[code].active;
-        writeServerState(st);
-        recordGmAudit("toggle_gift_code", code, `active=${st.gift_codes[code].active}`);
-        jsonResponse(req, res, 200, { ok: true, message: `อัปเดตสถานะโค้ด ${code} แล้ว` }, {}, true);
-        return;
-      }
-
-      if (action === "delete_gift_code") {
-        const code = String(body.code || "").trim().toUpperCase();
-        delete st.gift_codes[code];
-        writeServerState(st);
-        recordGmAudit("delete_gift_code", code, "Deleted");
-        jsonResponse(req, res, 200, { ok: true, message: `ลบโค้ด ${code} แล้ว` }, {}, true);
-        return;
-      }
-
-      if (action === "send_gm_chat") {
-        const message = String(body.message || "").trim().slice(0, 180);
-        if (!message) { jsonResponse(req, res, 400, { ok: false, error: "ข้อความว่าง" }, {}, true); return; }
-        st.chat_log.unshift({ id: crypto.randomBytes(6).toString("hex"), channel: "gm", sender: "[GM]", message, created_at: new Date().toISOString() });
-        st.chat_log = st.chat_log.slice(0, 100);
-        writeServerState(st);
-        for (const acc of Object.values(db.accounts)) {
-          if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
-          acc.pending_commands.push({ id: crypto.randomBytes(6).toString("hex"), type: "gm_chat", payload: { message }, created_at: new Date().toISOString() });
-          acc.pending_commands = acc.pending_commands.slice(-20);
-        }
-        writeAccountsDb(db);
-        recordGmAudit("send_gm_chat", "ALL", message);
-        jsonResponse(req, res, 200, { ok: true, message: "ส่งข้อความ [GM] เข้าแชทโลกแล้ว!" }, {}, true);
-        return;
-      }
-
-      if (action === "block_ip") {
-        const ip = String(body.ip || "").trim().slice(0, 64);
-        if (!ip || ip === clientIp) { jsonResponse(req, res, 400, { ok: false, error: "IP ไม่ถูกต้องหรือไม่สามารถบล็อก IP ตัวเองได้" }, {}, true); return; }
-        if (!st.ip_blacklist.includes(ip)) st.ip_blacklist.push(ip);
-        writeServerState(st);
-        recordGmAudit("block_ip", ip, "Added to IP blacklist");
-        jsonResponse(req, res, 200, { ok: true, message: `บล็อก IP ${ip} เรียบร้อย` }, {}, true);
-        return;
-      }
-
-      if (action === "unblock_ip") {
-        const ip = String(body.ip || "").trim();
-        st.ip_blacklist = st.ip_blacklist.filter((x) => x !== ip);
-        writeServerState(st);
-        recordGmAudit("unblock_ip", ip, "Removed from IP blacklist");
-        jsonResponse(req, res, 200, { ok: true, message: `ปลดบล็อก IP ${ip} แล้ว` }, {}, true);
-        return;
-      }
-
-      // Per-account GM actions
-      const { resolvedKey, acc } = findAccount();
-      if (!acc) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบผู้ใช้" }, {}, true); return; }
-
-      if (action === "approve" || action === "unban") {
-        acc.status = "active";
-        acc.ban_reason = "";
-        acc.ban_until = 0;
-        recordGmAudit(action, acc.username, "Account activated");
-      } else if (action === "ban") {
-        const reason = String(body.reason || "ละเมิดกฎเซิร์ฟเวอร์").trim().slice(0, 120);
-        const hrs = Math.max(0, Number(body.duration_hours || 0));
-        acc.status = "banned";
-        acc.ban_reason = reason;
-        acc.ban_until = hrs > 0 ? Date.now() + hrs * 3600_000 : 0;
-        acc.token_version = Number(acc.token_version || 1) + 1;
-        recordGmAudit("ban", acc.username, `${reason} (${hrs > 0 ? hrs + "h" : "ถาวร"})`);
-      } else if (action === "mute") {
-        const mins = Math.max(1, Math.trunc(Number(body.duration_minutes || 30)));
-        acc.mute_until = Date.now() + mins * 60_000;
-        recordGmAudit("mute", acc.username, `${mins} minutes`);
-      } else if (action === "unmute") {
-        acc.mute_until = 0;
-        recordGmAudit("unmute", acc.username, "Chat unmuted");
-      } else if (action === "set_role") {
-        acc.role = body.role === "gm" ? "gm" : "player";
-        recordGmAudit("set_role", acc.username, `role=${acc.role}`);
-      } else if (action === "revoke_sessions") {
-        acc.token_version = Number(acc.token_version || 1) + 1;
-        recordGmAudit("revoke_sessions", acc.username, "Session kicked");
-      } else if (action === "reset_password") {
-        const npw = String(body.new_password || "");
-        if (npw.length < 4 || npw.length > 64) { jsonResponse(req, res, 400, { ok: false, error: "รหัสผ่านใหม่ต้องยาว 4–64 ตัวอักษร" }, {}, true); return; }
-        acc.password_hash = hashPassword(npw);
-        acc.token_version = Number(acc.token_version || 1) + 1;
-        recordGmAudit("reset_password", acc.username, "Password reset by GM");
-      } else if (action === "edit_character") {
-        const slotIdx = Number(body.slot_index);
-        if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 2) { jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง" }, {}, true); return; }
-        const chars = Array.isArray(acc.characters) ? acc.characters : [];
-        const slot = chars.find((c) => Number(c.slot_index) === slotIdx);
-        if (!slot) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบตัวละครในช่องนี้" }, {}, true); return; }
-        const newName = String(body.display_name || slot.display_name).replace(/[\x00-\x1f\x7f<>]/g, "").trim().slice(0, 20);
-        const newCls = ALLOWED_HERO_CLASSES.has(String(body.hero_class || "").toLowerCase()) ? String(body.hero_class).toLowerCase() : slot.hero_class;
-        const newLevel = Math.min(60, Math.max(1, Math.trunc(Number(body.level || slot.level || 1))));
-        const newGold = Math.min(999999999, Math.max(0, Math.trunc(Number(body.gold ?? slot.gold ?? 500))));
-        const newDiamonds = Math.min(99999999, Math.max(0, Math.trunc(Number(body.diamonds ?? 0))));
-        if (newName.length >= 2) slot.display_name = newName;
-        slot.hero_class = newCls;
-        slot.level = newLevel;
-        slot.gold = newGold;
-        slot.updated_at = new Date().toISOString();
-        if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
-        acc.pending_commands.push({
-          id: crypto.randomBytes(6).toString("hex"),
-          type: "apply_gm_edit",
-          payload: { slot_index: slotIdx, display_name: slot.display_name, hero_class: newCls, level: newLevel, gold: newGold, diamonds: newDiamonds },
-          created_at: new Date().toISOString(),
-        });
-        recordGmAudit("edit_character", `${acc.username}#slot${slotIdx}`, `name=${slot.display_name} lv=${newLevel} gold=${newGold} dia=${newDiamonds}`);
-      } else if (action === "teleport_player") {
-        const z = ZONE_MAP.get(String(body.zone_id || ""));
-        if (!z) { jsonResponse(req, res, 400, { ok: false, error: "ไม่พบจุดวาร์ป" }, {}, true); return; }
-        if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
-        acc.pending_commands.push({
-          id: crypto.randomBytes(6).toString("hex"),
-          type: "teleport",
-          payload: { zone_id: z.id, zone_name: z.name, x: z.x, y: z.y, z: z.z },
-          created_at: new Date().toISOString(),
-        });
-        recordGmAudit("teleport_player", acc.username, `${z.name} (${z.x}, ${z.z})`);
-      } else if (action === "delete") {
-        delete db.accounts[resolvedKey];
-        writeAccountsDb(db);
-        recordGmAudit("delete_account", acc.username, "Account permanently deleted");
-        jsonResponse(req, res, 200, { ok: true, message: `ลบบัญชี ${acc.username} สำเร็จ` }, {}, true);
-        return;
-      } else {
-        jsonResponse(req, res, 400, { ok: false, error: "คำสั่งไม่ถูกต้อง" }, {}, true);
-        return;
-      }
-      writeAccountsDb(db);
-      jsonResponse(req, res, 200, { ok: true, message: `อัปเดตบัญชี ${acc.username} (${action}) สำเร็จ` }, {}, true);
+      const out = executeGmAction({
+        action: body.action,
+        body,
+        clientIp,
+        actorLabel: "ADMIN",
+        allowAdminOnly: true,
+      });
+      jsonResponse(req, res, out.status, out.payload, {}, true);
     } catch (err) {
       jsonResponse(req, res, 400, { ok: false, error: err.message }, {}, true);
+    }
+    return;
+  }
+
+  // IN-GAME GM API (Bearer-authenticated; verify ADMIN_KEY or requires account role === "gm")
+  if (urlPath === "/api/gm/verify-key" && req.method === "POST") {
+    if (!ADMIN_KEY) {
+      jsonResponse(req, res, 503, { ok: false, error: "เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า ADMIN_KEY ใน Render" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    const rl = checkRateLimit(`gm_verify:${clientIp}`, 5, 15 * 60_000);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "gm-verify"); return; }
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) {
+      jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบบัญชีออนไลน์ก่อนยืนยันสิทธิ์ GM" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const keyInput = String(body.key || "").trim();
+      if (!safeEqualSecret(keyInput, ADMIN_KEY)) {
+        recordSecurityAlert("gm_bad_key", clientIp, `Failed in-game GM key by ${bearer.acc.username}`);
+        jsonResponse(req, res, 403, { ok: false, error: "รหัสผ่านแอดมินไม่ถูกต้อง" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      bearer.acc.role = "gm";
+      writeAccountsDb(db);
+      recordGmAudit("gm_verify_key", bearer.acc.username, `Verified via ADMIN_KEY from IP ${clientIp}`);
+      jsonResponse(req, res, 200, { ok: true, role: "gm", message: "ยืนยันสิทธิ์ GM สำเร็จ! เปิดแผงควบคุม GM ได้ทันที" }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/gm/snapshot" && req.method === "GET") {
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) {
+      jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    if ((bearer.acc.role || "player") !== "gm" || (bearer.acc.status || "active") !== "active") {
+      jsonResponse(req, res, 403, { ok: false, error: "บัญชีนี้ไม่มีสิทธิ์ GM" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    const snap = buildAdminSnapshot();
+    const safeAccounts = (snap.accounts || []).map((a) => ({
+      dbKey: a.dbKey,
+      username: a.username,
+      role: a.role,
+      status: a.status,
+      ban_reason: a.ban_reason,
+      mute_until: a.mute_until,
+      online: a.online,
+      live_state: a.live_state,
+      characters: a.characters,
+      pendingMailCount: a.pendingMailCount,
+    }));
+    const srv = snap.serverState || {};
+    jsonResponse(req, res, 200, {
+      ok: true,
+      stats: snap.stats,
+      serverState: {
+        maintenance: Boolean(srv.maintenance),
+        maintenance_message: srv.maintenance_message || "",
+        require_approval: Boolean(srv.require_approval),
+        motd: srv.motd || "",
+        exp_rate: Number(srv.exp_rate || 1.0),
+        drop_rate: Number(srv.drop_rate || 1.0),
+        event_name: srv.event_name || "",
+        broadcasts: Array.isArray(srv.broadcasts) ? srv.broadcasts : [],
+        chat_log: Array.isArray(srv.chat_log) ? srv.chat_log : [],
+      },
+      accounts: safeAccounts,
+      items: GM_ITEM_CATALOG,
+      zones: GM_TELEPORT_ZONES,
+    }, { "Cache-Control": "no-store" });
+    return;
+  }
+
+  if (urlPath === "/api/gm/action" && req.method === "POST") {
+    const rl = checkRateLimit(`gm_action:${clientIp}`, 120, 15 * 60_000);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "gm-action"); return; }
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) {
+      jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    if ((bearer.acc.role || "player") !== "gm" || (bearer.acc.status || "active") !== "active") {
+      jsonResponse(req, res, 403, { ok: false, error: "บัญชีนี้ไม่มีสิทธิ์ GM" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const out = executeGmAction({
+        action: body.action,
+        body,
+        clientIp,
+        actorLabel: `GM:${bearer.acc.username}`,
+        allowAdminOnly: false,
+      });
+      jsonResponse(req, res, out.status, out.payload, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
     }
     return;
   }
