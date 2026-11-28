@@ -17,6 +17,9 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), "
 const ACCOUNTS_PATH = path.join(DATA_DIR, "accounts.json");
 const SECRET_KEY_PATH = path.join(DATA_DIR, "secret.key");
 const ENABLE_GAME_SPAWN = process.env.SPAWN_GODOT_SERVER !== "0" && Boolean(GODOT_BIN);
+const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+const REQUIRE_ADMIN_APPROVAL = process.env.REQUIRE_ADMIN_APPROVAL === "1";
+const ADMIN_KEY = String(process.env.ADMIN_KEY || "thai-legends-admin-2026");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -116,6 +119,15 @@ function jsonResponse(res, statusCode, data) {
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   });
   res.end(payload);
+}
+
+function htmlResponse(res, statusCode, html) {
+  res.writeHead(statusCode, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": Buffer.byteLength(html),
+    "Cache-Control": "no-cache",
+  });
+  res.end(html);
 }
 
 function readJsonBody(req, maxBytes = 65536) {
@@ -250,11 +262,15 @@ function safeResolveStatic(urlPath) {
   return null;
 }
 
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+
 function renderStatusHtml(req) {
   const proto = String(req.headers["x-forwarded-proto"] || "https");
   const host = String(req.headers.host || `localhost:${PORT}`);
   const originUrl = `${proto}://${host}`;
-  const webClientUrl = String(process.env.WEB_CLIENT_URL || "").trim();
+  const webClientUrl = String(process.env.WEB_CLIENT_URL || "https://armmer1141-thai-legends-online.static.hf.space/").trim();
   const db = readAccountsDb();
   const accountCount = Object.keys(db.accounts || {}).length;
   return `<!doctype html>
@@ -265,34 +281,107 @@ function renderStatusHtml(req) {
   <title>Thai Legends Online · Cloud Auth & Server Gateway</title>
   <style>
     body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0d0a08; color:#f7edd4; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
-    .card { max-width:560px; width:100%; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:24px 28px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
+    .card { max-width:580px; width:100%; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:24px 28px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
     h1 { margin:0 0 8px; font-size:22px; color:#fde68a; }
     .badge { display:inline-block; padding:4px 10px; border-radius:999px; background:#143622; color:#6ee7b7; border:1px solid #10b981; font-size:12px; font-weight:600; margin-bottom:16px; }
     p { line-height:1.6; color:#dfd4be; font-size:14px; }
     .box { background:#0b0907; border:1px solid #594423; border-radius:8px; padding:12px 14px; font-family:monospace; color:#fef08a; font-size:13px; word-break:break-all; margin:12px 0; }
-    a.btn { display:inline-block; margin-top:10px; padding:10px 16px; border-radius:8px; background:#b45309; color:#fff8e0; text-decoration:none; font-weight:600; font-size:14px; }
-    ul { margin:10px 0 0; padding-left:18px; color:#cbbda4; font-size:13px; line-height:1.7; }
+    a.btn { display:inline-block; margin-top:10px; margin-right:8px; padding:10px 16px; border-radius:8px; background:#b45309; color:#fff8e0; text-decoration:none; font-weight:600; font-size:14px; }
+    a.btn.sec { background:#1e293b; border:1px solid #475569; }
+    ul { margin:14px 0 0; padding-left:18px; color:#cbbda4; font-size:13px; line-height:1.7; }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="badge">ONLINE · พร้อมเชื่อมต่อ</div>
     <h1>Thai Legends Online · Cloud Gateway</h1>
-    <p>เซิร์ฟเวอร์ระบบ Login / สมัครสมาชิก / รายชื่อเซิร์ฟเวอร์ และฐานข้อมูลตัวละครกำลังทำงานปกติ (จำนวนบัญชีในระบบตอนนี้: <b>${accountCount}</b>)</p>
-    <p>นำลิงก์ด้านล่างไปใส่ที่ปุ่ม <b>⚙ ตั้งค่า VPS</b> ในหน้า Login ของตัวเกม Windows (<code>ThaiLegendsOnline.exe</code>):</p>
-    <div class="box">${originUrl}</div>
-    ${webClientUrl ? `<a class="btn" href="${webClientUrl}">เข้าเล่นผ่านเบราว์เซอร์</a>` : ""}
+    <p>เซิร์ฟเวอร์ระบบ Login / สมัครสมาชิก / รีเซ็ตรหัสผ่าน / รายชื่อเซิร์ฟเวอร์ กำลังทำงานปกติ (จำนวนบัญชีที่สมัครแล้ว: <b>${accountCount}</b>)</p>
+    <div class="box">${escapeHtml(originUrl)}</div>
+    <a class="btn" href="${escapeHtml(webClientUrl)}" target="_blank">เข้าเล่นผ่านเว็บ</a>
+    <a class="btn sec" href="/admin">หน้าจัดการแอดมิน (/admin)</a>
     <ul>
       <li>สถานะระบบ: <a href="/healthz" style="color:#fde68a">/healthz</a></li>
       <li>รายชื่อเซิร์ฟเวอร์: <a href="/api/servers" style="color:#fde68a">/api/servers</a></li>
+      <li>สถานะ Auth/Google/Approval: <a href="/api/auth/config" style="color:#fde68a">/api/auth/config</a></li>
     </ul>
   </div>
 </body>
 </html>`;
 }
 
+function renderAdminHtml(key, db) {
+  const accounts = Object.values(db.accounts || {});
+  const rows = accounts.map((acc) => {
+    const chars = Array.isArray(acc.characters) ? acc.characters : [];
+    const status = acc.status || "active";
+    const statusBadge = status === "active"
+      ? `<span style="color:#6ee7b7">ใช้งานได้ (active)</span>`
+      : status === "pending"
+      ? `<span style="color:#fde68a">รออนุมัติ (pending)</span>`
+      : `<span style="color:#fda4af">ถูกระงับ (${escapeHtml(status)})</span>`;
+    return `<tr>
+      <td><b>${escapeHtml(acc.username)}</b><br><small style="color:#94a3b8">${escapeHtml(acc.auth_provider || "password")}</small></td>
+      <td>${escapeHtml(acc.recovery_hint || "-")}</td>
+      <td>${statusBadge}</td>
+      <td>${chars.length} ตัว</td>
+      <td>${escapeHtml(String(acc.created_at || "").slice(0, 19).replace("T", " "))}</td>
+      <td>
+        <button onclick="act('${escapeHtml(acc.username)}','approve')">อนุมัติ</button>
+        <button onclick="act('${escapeHtml(acc.username)}','ban')">แบน</button>
+        <button onclick="resetPw('${escapeHtml(acc.username)}')">รีเซ็ตรหัส</button>
+      </td>
+    </tr>`;
+  }).join("");
+
+  return `<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Admin · Thai Legends Online</title>
+  <style>
+    body { margin:0; font-family: system-ui, sans-serif; background:#0d0a08; color:#f7edd4; padding:24px; }
+    .wrap { max-width:980px; margin:0 auto; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:20px 24px; }
+    h1 { margin:0 0 6px; color:#fde68a; font-size:20px; }
+    table { width:100%; border-collapse:collapse; margin-top:16px; font-size:13px; }
+    th, td { border-bottom:1px solid #33291f; padding:10px 8px; text-align:left; vertical-align:top; }
+    th { color:#fde68a; }
+    button { background:#271e15; color:#fde68a; border:1px solid #b48a3c; border-radius:6px; padding:5px 9px; cursor:pointer; margin-right:4px; font-size:12px; }
+    button:hover { background:#452c16; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>แผงควบคุมแอดมิน · Thai Legends Online</h1>
+    <p style="color:#cbd5e1;font-size:13px">โหมดสมัครปัจจุบัน: <b>${REQUIRE_ADMIN_APPROVAL ? "ต้องรอแอดมินกดอนุมัติ" : "สมัครแล้วเข้าเล่นได้ทันที (Auto-Approve)"}</b> · จำนวนบัญชีทั้งหมด: <b>${accounts.length}</b> · เก็บข้อมูลที่: <code>${escapeHtml(ACCOUNTS_PATH)}</code></p>
+    <table>
+      <thead><tr><th>ไอดี</th><th>คำช่วยจำ/อีเมล</th><th>สถานะ</th><th>ตัวละคร</th><th>วันที่สมัคร</th><th>จัดการ</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:#94a3b8">ยังไม่มีผู้สมัคร</td></tr>'}</tbody>
+    </table>
+  </div>
+  <script>
+    const KEY = ${JSON.stringify(key)};
+    async function act(username, action, extra = {}) {
+      const r = await fetch('/api/admin/action?key=' + encodeURIComponent(KEY), {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ username, action, ...extra })
+      });
+      const j = await r.json();
+      alert(j.message || j.error || 'เสร็จสิ้น');
+      location.reload();
+    }
+    function resetPw(username) {
+      const npw = prompt('กรอกรหัสผ่านใหม่สำหรับ ' + username + ' (4-64 ตัว):');
+      if (npw) act(username, 'reset_password', { new_password: npw });
+    }
+  </script>
+</body>
+</html>`;
+}
+
 const server = http.createServer(async (req, res) => {
-  const urlPath = (req.url || "/").split("?")[0];
+  const fullUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const urlPath = fullUrl.pathname;
 
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
@@ -315,6 +404,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (urlPath === "/api/auth/config" && req.method === "GET") {
+    jsonResponse(res, 200, {
+      ok: true,
+      googleEnabled: Boolean(GOOGLE_CLIENT_ID),
+      googleClientId: GOOGLE_CLIENT_ID,
+      requireApproval: REQUIRE_ADMIN_APPROVAL,
+    });
+    return;
+  }
+
   if (urlPath === "/api/servers" && req.method === "GET") {
     jsonResponse(res, 200, {
       ok: true,
@@ -329,6 +428,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const rawUser = String(body.username || "").trim();
       const password = String(body.password || "");
+      const recoveryHint = String(body.recovery_hint || "").trim().toLowerCase();
       if (!/^[a-zA-Z0-9_]{3,16}$/.test(rawUser)) {
         jsonResponse(res, 400, { ok: false, error: "ชื่อผู้ใช้ต้องเป็น a-z, A-Z, 0-9 หรือ _ ยาว 3–16 ตัวอักษร" });
         return;
@@ -344,19 +444,33 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const accountId = crypto.randomUUID();
+      const initialStatus = REQUIRE_ADMIN_APPROVAL ? "pending" : "active";
       db.accounts[key] = {
         id: accountId,
         username: rawUser,
         password_hash: hashPassword(password),
+        recovery_hint: recoveryHint,
+        auth_provider: "password",
+        status: initialStatus,
         created_at: new Date().toISOString(),
         characters: [],
       };
       writeAccountsDb(db);
+      if (initialStatus === "pending") {
+        jsonResponse(res, 201, {
+          ok: true,
+          pending: true,
+          message: "สมัครสมาชิกสำเร็จ กรุณารอแอดมินอนุมัติบัญชีที่หน้า /admin ก่อนเข้าเล่น",
+          account: { id: accountId, username: rawUser, status: "pending" },
+        });
+        return;
+      }
       const token = signToken({ sub: key, id: accountId, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
       jsonResponse(res, 201, {
         ok: true,
+        pending: false,
         token,
-        account: { id: accountId, username: rawUser, created_at: db.accounts[key].created_at },
+        account: { id: accountId, username: rawUser, status: "active", created_at: db.accounts[key].created_at },
         characters: [],
       });
     } catch (err) {
@@ -376,13 +490,154 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(res, 401, { ok: false, error: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" });
         return;
       }
+      if (acc.status === "pending") {
+        jsonResponse(res, 403, { ok: false, error: "บัญชีนี้อยู่ระหว่างรอแอดมินกดอนุมัติ (/admin)" });
+        return;
+      }
+      if (acc.status === "banned") {
+        jsonResponse(res, 403, { ok: false, error: "บัญชีนี้ถูกระงับการใช้งาน" });
+        return;
+      }
       const token = signToken({ sub: acc.username.toLowerCase(), id: acc.id, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
       jsonResponse(res, 200, {
         ok: true,
         token,
-        account: { id: acc.id, username: acc.username, created_at: acc.created_at },
+        account: { id: acc.id, username: acc.username, status: acc.status || "active", created_at: acc.created_at },
         characters: Array.isArray(acc.characters) ? acc.characters : [],
       });
+    } catch (err) {
+      jsonResponse(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auth/reset-password" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const rawUser = String(body.username || "").trim();
+      const hint = String(body.recovery_hint || "").trim().toLowerCase();
+      const newPw = String(body.new_password || "");
+      if (newPw.length < 4 || newPw.length > 64) {
+        jsonResponse(res, 400, { ok: false, error: "รหัสผ่านใหม่ต้องยาว 4–64 ตัวอักษร" });
+        return;
+      }
+      const db = readAccountsDb();
+      const key = rawUser.toLowerCase();
+      const acc = db.accounts[key];
+      if (!acc) {
+        jsonResponse(res, 404, { ok: false, error: "ไม่พบชื่อผู้ใช้นี้ในระบบ" });
+        return;
+      }
+      const storedHint = String(acc.recovery_hint || "").trim().toLowerCase();
+      if (!storedHint || storedHint !== hint) {
+        jsonResponse(res, 403, { ok: false, error: "อีเมลหรือคำช่วยจำตอนสมัครไม่ตรงกัน" });
+        return;
+      }
+      acc.password_hash = hashPassword(newPw);
+      writeAccountsDb(db);
+      jsonResponse(res, 200, { ok: true, message: "ตั้งรหัสผ่านใหม่สำเร็จ! สามารถเข้าสู่ระบบได้ทันที" });
+    } catch (err) {
+      jsonResponse(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auth/google" && req.method === "POST") {
+    try {
+      if (!GOOGLE_CLIENT_ID) {
+        jsonResponse(res, 501, { ok: false, error: "ยังไม่ได้ตั้งค่า GOOGLE_CLIENT_ID บนเซิร์ฟเวอร์ Render" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const idToken = String(body.id_token || "").trim();
+      if (!idToken) {
+        jsonResponse(res, 400, { ok: false, error: "ไม่พบ Google id_token" });
+        return;
+      }
+      const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`);
+      if (!verifyRes.ok) {
+        jsonResponse(res, 401, { ok: false, error: "ยืนยันตัวตน Google Token ไม่สำเร็จ" });
+        return;
+      }
+      const payload = await verifyRes.json();
+      if (payload.aud !== GOOGLE_CLIENT_ID) {
+        jsonResponse(res, 401, { ok: false, error: "Google Client ID ไม่ตรงกับเซิร์ฟเวอร์" });
+        return;
+      }
+      const db = readAccountsDb();
+      const key = `google_${String(payload.sub || "").toLowerCase()}`;
+      if (!db.accounts[key]) {
+        const displayHandle = String(payload.email || key).split("@")[0].replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 16) || key.slice(0, 14);
+        db.accounts[key] = {
+          id: crypto.randomUUID(),
+          username: displayHandle,
+          recovery_hint: String(payload.email || "").toLowerCase(),
+          auth_provider: "google",
+          status: REQUIRE_ADMIN_APPROVAL ? "pending" : "active",
+          created_at: new Date().toISOString(),
+          characters: [],
+        };
+        writeAccountsDb(db);
+      }
+      const acc = db.accounts[key];
+      if (acc.status === "pending") {
+        jsonResponse(res, 403, { ok: false, error: "บัญชี Google นี้อยู่ระหว่างรอแอดมินอนุมัติ (/admin)" });
+        return;
+      }
+      const token = signToken({ sub: key, id: acc.id, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
+      jsonResponse(res, 200, {
+        ok: true,
+        token,
+        account: { id: acc.id, username: acc.username, status: acc.status || "active" },
+        characters: Array.isArray(acc.characters) ? acc.characters : [],
+      });
+    } catch (err) {
+      jsonResponse(res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (urlPath === "/admin" && req.method === "GET") {
+    const provided = String(fullUrl.searchParams.get("key") || "");
+    if (provided !== ADMIN_KEY) {
+      htmlResponse(res, 200, `<!doctype html><html lang="th"><head><meta charset="utf-8"><title>Admin Login</title></head><body style="background:#0d0a08;color:#fde68a;font-family:sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center"><form method="GET" action="/admin" style="background:#17120e;border:1px solid #c99c46;padding:24px;border-radius:12px"><h2>Admin · Thai Legends Online</h2><p>กรอกรหัสผ่านแอดมิน (ADMIN_KEY):</p><input name="key" type="password" placeholder="รหัสแอดมิน" style="padding:8px;width:240px" /> <button type="submit" style="padding:8px 14px">เข้าดู</button></form></body></html>`);
+      return;
+    }
+    htmlResponse(res, 200, renderAdminHtml(provided, readAccountsDb()));
+    return;
+  }
+
+  if (urlPath === "/api/admin/action" && req.method === "POST") {
+    const provided = String(fullUrl.searchParams.get("key") || "");
+    if (provided !== ADMIN_KEY) {
+      jsonResponse(res, 401, { ok: false, error: "รหัสผ่านแอดมินไม่ถูกต้อง" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const uname = String(body.username || "").trim().toLowerCase();
+      const action = String(body.action || "");
+      const db = readAccountsDb();
+      const acc = db.accounts[uname];
+      if (!acc) {
+        jsonResponse(res, 404, { ok: false, error: "ไม่พบผู้ใช้" });
+        return;
+      }
+      if (action === "approve") acc.status = "active";
+      else if (action === "ban") acc.status = "banned";
+      else if (action === "reset_password") {
+        const npw = String(body.new_password || "");
+        if (npw.length < 4 || npw.length > 64) {
+          jsonResponse(res, 400, { ok: false, error: "รหัสผ่านใหม่ต้องยาว 4–64 ตัวอักษร" });
+          return;
+        }
+        acc.password_hash = hashPassword(npw);
+      } else {
+        jsonResponse(res, 400, { ok: false, error: "คำสั่งไม่ถูกต้อง" });
+        return;
+      }
+      writeAccountsDb(db);
+      jsonResponse(res, 200, { ok: true, message: `อัปเดตบัญชี ${acc.username} (${action}) สำเร็จ` });
     } catch (err) {
       jsonResponse(res, 400, { ok: false, error: err.message });
     }
@@ -466,13 +721,7 @@ const server = http.createServer(async (req, res) => {
   const filePath = safeResolveStatic(req.url);
   if (!filePath) {
     if (urlPath === "/" || urlPath === "/index.html") {
-      const html = renderStatusHtml(req);
-      res.writeHead(200, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Length": Buffer.byteLength(html),
-        "Cache-Control": "no-cache",
-      });
-      res.end(html);
+      htmlResponse(res, 200, renderStatusHtml(req));
       return;
     }
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
