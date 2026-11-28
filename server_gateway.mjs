@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { renderAdminDashboardHtml, GM_ITEM_CATALOG, GM_TELEPORT_ZONES } from "./admin_panel.mjs";
 
 const PORT = Number(process.env.PORT || 10000);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -15,16 +16,20 @@ const WEB_DIR = path.resolve(
 );
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), "data"));
 const ACCOUNTS_PATH = path.join(DATA_DIR, "accounts.json");
+const SERVER_STATE_PATH = path.join(DATA_DIR, "server_state.json");
+const GM_AUDIT_PATH = path.join(DATA_DIR, "gm_audit.json");
 const SECRET_KEY_PATH = path.join(DATA_DIR, "secret.key");
 const ENABLE_GAME_SPAWN = process.env.SPAWN_GODOT_SERVER !== "0" && Boolean(GODOT_BIN);
 const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || "").trim();
 const GOOGLE_CLIENT_SECRET = String(process.env.GOOGLE_CLIENT_SECRET || "").trim();
-const REQUIRE_ADMIN_APPROVAL = process.env.REQUIRE_ADMIN_APPROVAL === "1";
+const REQUIRE_ADMIN_APPROVAL_ENV = process.env.REQUIRE_ADMIN_APPROVAL === "1";
 const ADMIN_KEY = String(process.env.ADMIN_KEY || "").trim();
 const PUBLIC_BASE_URL = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
 
 const ALLOWED_HERO_CLASSES = new Set(["muaythai", "swordsman", "archer", "mage"]);
 const ALLOWED_SERVER_IDS = new Set(["suwannaphum", "himmapan", "local"]);
+const VALID_ITEM_IDS = new Set(GM_ITEM_CATALOG.map((it) => it.id));
+const ZONE_MAP = new Map(GM_TELEPORT_ZONES.map((z) => [z.id, z]));
 const ALLOWED_EXACT_ORIGINS = new Set([
   "https://armmer1141-thai-legends-online.static.hf.space",
   "https://thai-legends-online-server.onrender.com",
@@ -33,10 +38,12 @@ const ALLOWED_EXACT_ORIGINS = new Set([
 const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
 const GOOGLE_STATE_RE = /^[a-zA-Z0-9_-]{12,64}$/;
 const CHAR_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const GIFT_CODE_RE = /^[A-Z0-9_]{3,24}$/;
 const ADMIN_COOKIE_NAME = "tlo_admin_session";
 const ADMIN_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 const RATE_LIMIT_MAX_BUCKETS = 5000;
 const PENDING_GOOGLE_MAX = 500;
+const ONLINE_WINDOW_MS = 3 * 60 * 1000;
 
 const pendingGoogleAuth = new Map();
 const rateLimitBuckets = new Map();
@@ -58,6 +65,141 @@ function loadOrCreateSecret() {
 
 const SESSION_SECRET = loadOrCreateSecret();
 
+function atomicWriteJson(filePath, obj) {
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+function defaultServerState() {
+  return {
+    maintenance: false,
+    maintenance_message: "เซิร์ฟเวอร์กำลังปิดปรับปรุงชั่วคราว กรุณาลองใหม่อีกครั้ง",
+    require_approval: REQUIRE_ADMIN_APPROVAL_ENV,
+    motd: "ยินดีต้อนรับสู่ไทยเลเจนด์ออนไลน์! พิมพ์ /code เพื่อรับไอเทมโค้ด",
+    exp_rate: 1.0,
+    drop_rate: 1.0,
+    event_name: "",
+    broadcasts: [],
+    chat_log: [],
+    ip_blacklist: [],
+    security_alerts: [],
+    gift_codes: Object.create(null),
+  };
+}
+
+function readServerState() {
+  const def = defaultServerState();
+  try {
+    if (!fs.existsSync(SERVER_STATE_PATH)) return def;
+    const raw = JSON.parse(fs.readFileSync(SERVER_STATE_PATH, "utf8"));
+    if (!raw || typeof raw !== "object") return def;
+    const cleanCodes = Object.create(null);
+    if (raw.gift_codes && typeof raw.gift_codes === "object") {
+      for (const [k, v] of Object.entries(raw.gift_codes)) {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype" && v && typeof v === "object") {
+          cleanCodes[k] = v;
+        }
+      }
+    }
+    return {
+      ...def,
+      maintenance: Boolean(raw.maintenance),
+      maintenance_message: String(raw.maintenance_message || def.maintenance_message).slice(0, 200),
+      require_approval: raw.require_approval === undefined ? REQUIRE_ADMIN_APPROVAL_ENV : Boolean(raw.require_approval),
+      motd: String(raw.motd || def.motd).slice(0, 200),
+      exp_rate: Math.min(10, Math.max(0.5, Number(raw.exp_rate || 1.0))),
+      drop_rate: Math.min(10, Math.max(0.5, Number(raw.drop_rate || 1.0))),
+      event_name: String(raw.event_name || "").slice(0, 80),
+      broadcasts: Array.isArray(raw.broadcasts) ? raw.broadcasts.slice(-20) : [],
+      chat_log: Array.isArray(raw.chat_log) ? raw.chat_log.slice(-100) : [],
+      ip_blacklist: Array.isArray(raw.ip_blacklist) ? raw.ip_blacklist.slice(0, 200) : [],
+      security_alerts: Array.isArray(raw.security_alerts) ? raw.security_alerts.slice(0, 200) : [],
+      gift_codes: cleanCodes,
+    };
+  } catch (err) {
+    console.error(`[server-state] Read failed: ${err.message}`);
+    return def;
+  }
+}
+
+function writeServerState(st) {
+  atomicWriteJson(SERVER_STATE_PATH, st);
+}
+
+function readGmAudit() {
+  try {
+    if (!fs.existsSync(GM_AUDIT_PATH)) return { entries: [] };
+    const parsed = JSON.parse(fs.readFileSync(GM_AUDIT_PATH, "utf8"));
+    if (parsed && Array.isArray(parsed.entries)) return parsed;
+  } catch {}
+  return { entries: [] };
+}
+
+function recordGmAudit(action, target, detail) {
+  const audit = readGmAudit();
+  audit.entries.unshift({
+    id: crypto.randomBytes(6).toString("hex"),
+    action: String(action || ""),
+    target: String(target || "-"),
+    detail: String(detail || "").slice(0, 240),
+    created_at: new Date().toISOString(),
+  });
+  audit.entries = audit.entries.slice(0, 500);
+  atomicWriteJson(GM_AUDIT_PATH, audit);
+}
+
+function recordSecurityAlert(type, ip, detail) {
+  const st = readServerState();
+  st.security_alerts.unshift({
+    id: crypto.randomBytes(6).toString("hex"),
+    type: String(type || "alert"),
+    ip: String(ip || "-"),
+    detail: String(detail || "").slice(0, 200),
+    created_at: new Date().toISOString(),
+  });
+  st.security_alerts = st.security_alerts.slice(0, 200);
+  writeServerState(st);
+}
+
+function readAccountsDb() {
+  try {
+    if (!fs.existsSync(ACCOUNTS_PATH)) {
+      return { accounts: Object.create(null) };
+    }
+    const raw = fs.readFileSync(ACCOUNTS_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.accounts && typeof parsed.accounts === "object") {
+      const cleanAccounts = Object.create(null);
+      for (const [k, v] of Object.entries(parsed.accounts)) {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype" && v && typeof v === "object") {
+          cleanAccounts[k] = v;
+        }
+      }
+      return { accounts: cleanAccounts };
+    }
+  } catch (err) {
+    console.error(`[auth-db] Failed to read ${ACCOUNTS_PATH}: ${err.message}`);
+  }
+  return { accounts: Object.create(null) };
+}
+
+function writeAccountsDb(db) {
+  atomicWriteJson(ACCOUNTS_PATH, db);
+}
+
+function checkAutoUnban(acc, db) {
+  if (!acc) return false;
+  if (acc.status === "banned" && Number(acc.ban_until || 0) > 0 && Date.now() > Number(acc.ban_until)) {
+    acc.status = "active";
+    acc.ban_until = 0;
+    acc.ban_reason = "";
+    writeAccountsDb(db);
+    return true;
+  }
+  return false;
+}
+
 function safeEqualSecret(a, b) {
   const strA = String(a || "");
   const strB = String(b || "");
@@ -77,9 +219,7 @@ function checkRateLimit(bucketKey, maxHits, windowMs) {
   const now = Date.now();
   if (rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
     for (const [k, v] of rateLimitBuckets.entries()) {
-      if (!v || now > v.resetAt) {
-        rateLimitBuckets.delete(k);
-      }
+      if (!v || now > v.resetAt) rateLimitBuckets.delete(k);
     }
     if (rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
       const oldestKey = rateLimitBuckets.keys().next().value;
@@ -102,9 +242,7 @@ function checkRateLimit(bucketKey, maxHits, windowMs) {
 function prunePendingGoogleAuth() {
   const now = Date.now();
   for (const [k, v] of pendingGoogleAuth.entries()) {
-    if (!v || now > Number(v.expiresAt || 0)) {
-      pendingGoogleAuth.delete(k);
-    }
+    if (!v || now > Number(v.expiresAt || 0)) pendingGoogleAuth.delete(k);
   }
 }
 
@@ -117,8 +255,7 @@ function resolveRequestOrigin(req) {
 }
 
 function resolveCanonicalOrigin(req) {
-  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
-  return resolveRequestOrigin(req);
+  return PUBLIC_BASE_URL || resolveRequestOrigin(req);
 }
 
 function isOriginAllowed(origin) {
@@ -130,9 +267,7 @@ function isOriginAllowed(origin) {
 function getCorsHeaders(req, isAdminRoute = false) {
   if (isAdminRoute) return {};
   const origin = String(req.headers.origin || "").trim();
-  if (!origin || !isOriginAllowed(origin)) {
-    return { Vary: "Origin" };
-  }
+  if (!origin || !isOriginAllowed(origin)) return { Vary: "Origin" };
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
@@ -190,9 +325,7 @@ function verifyAdminSession(req) {
 function isSameOriginAdminRequest(req) {
   const expectedOrigin = resolveRequestOrigin(req);
   const origin = String(req.headers.origin || "").trim();
-  if (origin) {
-    return origin === expectedOrigin || (PUBLIC_BASE_URL && origin === PUBLIC_BASE_URL);
-  }
+  if (origin) return origin === expectedOrigin || (PUBLIC_BASE_URL && origin === PUBLIC_BASE_URL);
   const referer = String(req.headers.referer || "").trim();
   if (referer) {
     try {
@@ -203,34 +336,6 @@ function isSameOriginAdminRequest(req) {
     }
   }
   return false;
-}
-
-function readAccountsDb() {
-  try {
-    if (!fs.existsSync(ACCOUNTS_PATH)) {
-      return { accounts: Object.create(null) };
-    }
-    const raw = fs.readFileSync(ACCOUNTS_PATH, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && parsed.accounts && typeof parsed.accounts === "object") {
-      const cleanAccounts = Object.create(null);
-      for (const [k, v] of Object.entries(parsed.accounts)) {
-        if (k !== "__proto__" && k !== "constructor" && k !== "prototype" && v && typeof v === "object") {
-          cleanAccounts[k] = v;
-        }
-      }
-      return { accounts: cleanAccounts };
-    }
-  } catch (err) {
-    console.error(`[auth-db] Failed to read ${ACCOUNTS_PATH}: ${err.message}`);
-  }
-  return { accounts: Object.create(null) };
-}
-
-function writeAccountsDb(db) {
-  const tmpPath = `${ACCOUNTS_PATH}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), "utf8");
-  fs.renameSync(tmpPath, ACCOUNTS_PATH);
 }
 
 function hashPassword(password, saltHex = crypto.randomBytes(16).toString("hex")) {
@@ -282,9 +387,10 @@ function getBearerAccount(req, db) {
   const key = String(claims.sub).toLowerCase();
   const acc = db.accounts[key];
   if (!acc) return null;
+  checkAutoUnban(acc, db);
   if ((acc.status || "active") !== "active") return null;
   if (Number(claims.tv || 1) !== Number(acc.token_version || 1)) return null;
-  return acc;
+  return { acc, key };
 }
 
 function jsonResponse(req, res, statusCode, data, extraHeaders = {}, isAdminRoute = false) {
@@ -343,39 +449,30 @@ async function readFormOrJsonBody(req, maxBytes = 65536) {
   if (!raw) return {};
   const ct = String(req.headers["content-type"] || "").toLowerCase();
   if (ct.includes("application/x-www-form-urlencoded")) {
-    const params = new URLSearchParams(raw);
     const out = {};
-    for (const [k, v] of params.entries()) {
-      out[k] = v;
-    }
+    for (const [k, v] of new URLSearchParams(raw).entries()) out[k] = v;
     return out;
   }
   try {
     return JSON.parse(raw);
   } catch {
-    const params = new URLSearchParams(raw);
     const out = {};
-    for (const [k, v] of params.entries()) {
-      out[k] = v;
-    }
+    for (const [k, v] of new URLSearchParams(raw).entries()) out[k] = v;
     return out;
   }
 }
 
-function upsertGoogleAccount(payload) {
+function upsertGoogleAccount(payload, clientIp) {
   const sub = String(payload && payload.sub || "").trim();
-  if (!sub) {
-    return { ok: false, status: 400, error: "ไม่พบรหัสผู้ใช้ Google (sub)" };
-  }
+  if (!sub) return { ok: false, status: 400, error: "ไม่พบรหัสผู้ใช้ Google (sub)" };
   const iss = String(payload && payload.iss || "").trim();
   if (iss && !GOOGLE_ISSUERS.has(iss)) {
     return { ok: false, status: 401, error: "แหล่งออกโทเคน Google (iss) ไม่ถูกต้อง" };
   }
   const emailVerified = payload && (payload.email_verified === true || payload.email_verified === "true");
-  if (!emailVerified) {
-    return { ok: false, status: 401, error: "อีเมลบัญชี Google ยังไม่ได้รับการยืนยัน" };
-  }
+  if (!emailVerified) return { ok: false, status: 401, error: "อีเมลบัญชี Google ยังไม่ได้รับการยืนยัน" };
 
+  const st = readServerState();
   const db = readAccountsDb();
   const key = `google_${sub.toLowerCase()}`;
   if (!db.accounts[key]) {
@@ -387,20 +484,28 @@ function upsertGoogleAccount(payload) {
       username: displayHandle,
       recovery_hint: emailRaw.toLowerCase(),
       auth_provider: "google",
-      status: REQUIRE_ADMIN_APPROVAL ? "pending" : "active",
+      role: "player",
+      status: st.require_approval ? "pending" : "active",
       token_version: 1,
+      last_ip: clientIp || "",
       created_at: new Date().toISOString(),
       characters: [],
+      mailbox: [],
+      pending_commands: [],
     };
     writeAccountsDb(db);
   }
   const acc = db.accounts[key];
-  if (acc.status === "pending") {
-    return { ok: false, status: 403, error: "บัญชี Google นี้อยู่ระหว่างรอแอดมินอนุมัติ (/admin)" };
+  checkAutoUnban(acc, db);
+  if (st.maintenance && (acc.role || "player") !== "gm") {
+    return { ok: false, status: 503, error: st.maintenance_message };
   }
+  if (acc.status === "pending") return { ok: false, status: 403, error: "บัญชี Google นี้อยู่ระหว่างรอแอดมินอนุมัติ (/admin)" };
   if (acc.status === "banned") {
-    return { ok: false, status: 403, error: "บัญชี Google นี้ถูกระงับการใช้งาน" };
+    return { ok: false, status: 403, error: `บัญชี Google นี้ถูกระงับการใช้งาน${acc.ban_reason ? " (" + acc.ban_reason + ")" : ""}` };
   }
+  acc.last_ip = clientIp || acc.last_ip || "";
+  writeAccountsDb(db);
   const token = signToken({
     sub: key,
     id: acc.id,
@@ -415,9 +520,75 @@ function upsertGoogleAccount(payload) {
       id: acc.id,
       username: acc.username,
       status: acc.status || "active",
+      role: acc.role || "player",
       auth_provider: acc.auth_provider || "google",
     },
     characters: Array.isArray(acc.characters) ? acc.characters : [],
+  };
+}
+
+function buildAdminSnapshot() {
+  const db = readAccountsDb();
+  const srv = readServerState();
+  const audit = readGmAudit();
+  const now = Date.now();
+
+  let totalCharacters = 0;
+  let pendingCount = 0;
+  let bannedCount = 0;
+  let mutedCount = 0;
+  let totalGold = 0;
+
+  const accounts = Object.entries(db.accounts || {}).map(([dbKey, acc]) => {
+    checkAutoUnban(acc, db);
+    const chars = Array.isArray(acc.characters) ? acc.characters : [];
+    totalCharacters += chars.length;
+    if (acc.status === "pending") pendingCount += 1;
+    if (acc.status === "banned") bannedCount += 1;
+    if (Number(acc.mute_until || 0) > now) mutedCount += 1;
+    for (const c of chars) totalGold += Math.max(0, Number(c.gold || 0));
+    const lastSeenMs = acc.last_seen_at ? Date.parse(acc.last_seen_at) : 0;
+    const online = Boolean(lastSeenMs && now - lastSeenMs < ONLINE_WINDOW_MS && (acc.status || "active") === "active");
+    const mailbox = Array.isArray(acc.mailbox) ? acc.mailbox : [];
+    return {
+      dbKey,
+      id: acc.id,
+      username: acc.username || dbKey,
+      recovery_hint: acc.recovery_hint || "",
+      auth_provider: acc.auth_provider || "password",
+      role: acc.role || "player",
+      status: acc.status || "active",
+      ban_reason: acc.ban_reason || "",
+      ban_until: Number(acc.ban_until || 0),
+      mute_until: Number(acc.mute_until || 0),
+      last_ip: acc.last_ip || "",
+      last_seen_at: acc.last_seen_at || "",
+      created_at: acc.created_at || "",
+      online,
+      live_state: acc.live_state || {},
+      characters: chars,
+      pendingMailCount: mailbox.filter((m) => !m.claimed).length,
+    };
+  });
+
+  accounts.sort((a, b) => Number(b.online) - Number(a.online));
+  const giftCodes = Object.values(srv.gift_codes || {});
+
+  return {
+    serverState: srv,
+    accounts,
+    giftCodes,
+    audit: Array.isArray(audit.entries) ? audit.entries.slice(0, 150) : [],
+    stats: {
+      totalAccounts: accounts.length,
+      totalCharacters,
+      pendingCount,
+      bannedCount,
+      mutedCount,
+      totalGold,
+      uptimeSec: Math.floor(process.uptime()),
+      memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+    },
   };
 }
 
@@ -447,56 +618,36 @@ function startGodotServer() {
     return;
   }
   const args = ["--headless"];
-  if (GODOT_PCK && fs.existsSync(GODOT_PCK)) {
-    args.push("--main-pack", GODOT_PCK);
-  } else {
-    const projDir = process.env.GODOT_PROJECT_DIR || "";
-    if (projDir) args.push("--path", projDir);
-  }
-  args.push(
-    "--script",
-    "res://scripts/dedicated_server_bootstrap.gd",
-    "--",
-    "--dedicated-server",
-    "--session-server",
-    "--transport=ws",
-    `--port=${GODOT_WS_PORT}`,
-    "--max-clients=32"
-  );
-  console.log(`[gateway] Spawning Godot headless server: ${GODOT_BIN} ${args.join(" ")}`);
+  if (GODOT_PCK && fs.existsSync(GODOT_PCK)) args.push("--main-pack", GODOT_PCK);
+  else if (process.env.GODOT_PROJECT_DIR) args.push("--path", process.env.GODOT_PROJECT_DIR);
+  args.push("--script", "res://scripts/dedicated_server_bootstrap.gd", "--", "--dedicated-server", "--session-server", "--transport=ws", `--port=${GODOT_WS_PORT}`, "--max-clients=32");
   godotProc = spawn(GODOT_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
   godotProc.stdout.on("data", (chunk) => {
     const text = chunk.toString();
     process.stdout.write(`[godot] ${text}`);
-    if (text.includes("DEDICATED_SERVER_READY")) {
-      godotReady = true;
-    }
+    if (text.includes("DEDICATED_SERVER_READY")) godotReady = true;
   });
-  godotProc.stderr.on("data", (chunk) => {
-    process.stderr.write(`[godot-err] ${chunk.toString()}`);
-  });
-  godotProc.on("exit", (code, sig) => {
-    console.error(`[gateway] Godot exited code=${code} sig=${sig}; restarting in 3s...`);
-    godotReady = false;
-    setTimeout(startGodotServer, 3000);
-  });
+  godotProc.stderr.on("data", (chunk) => process.stderr.write(`[godot-err] ${chunk.toString()}`));
+  godotProc.on("exit", () => { godotReady = false; setTimeout(startGodotServer, 3000); });
 }
 
 function buildServersSnapshot() {
-  const loadStatus = activeSockets >= 24 ? "หนาแน่น" : activeSockets >= 8 ? "ปกติ" : "ว่าง";
+  const snap = buildAdminSnapshot();
+  const onlineN = Math.max(activeSockets, snap.accounts.filter((a) => a.online).length);
+  const loadStatus = snap.serverState.maintenance ? "ปิดปรับปรุง" : (onlineN >= 24 ? "หนาแน่น" : onlineN >= 8 ? "ปกติ" : "ว่าง");
   return [
     {
       id: "suwannaphum",
       name: "สุวรรณภูมิ (Official · แนะนำ)",
       region: "Asia / Cloud VPS",
-      online_players: activeSockets,
+      online_players: onlineN,
       max_players: 32,
       status: godotReady ? loadStatus : "กำลังเริ่มระบบ",
       ws_path: "/ws",
       recommended: true,
       channels: [
-        { id: "ch1", name: "CH.1 ตลาดบ้านศิลา", players: activeSockets, max: 32, status: loadStatus, mode: "dedicated" },
-        { id: "ch2", name: "CH.2 ลานฝึกหิมพานต์", players: Math.max(0, Math.floor(activeSockets / 2)), max: 32, status: "ว่าง", mode: "dedicated" },
+        { id: "ch1", name: "CH.1 ตลาดบ้านศิลา", players: onlineN, max: 32, status: loadStatus, mode: "dedicated" },
+        { id: "ch2", name: "CH.2 ลานฝึกหิมพานต์", players: Math.max(0, Math.floor(onlineN / 2)), max: 32, status: "ว่าง", mode: "dedicated" },
         { id: "ch3", name: "CH.3 เขตสังเวียนอสูร", players: 0, max: 32, status: "ว่าง", mode: "dedicated" },
         { id: "ch4", name: "CH.4 PK สำนักประลอง", players: 0, max: 32, status: "ว่าง", mode: "dedicated" },
       ],
@@ -507,7 +658,7 @@ function buildServersSnapshot() {
       region: "Asia / Cloud VPS",
       online_players: 0,
       max_players: 32,
-      status: "ว่าง",
+      status: snap.serverState.maintenance ? "ปิดปรับปรุง" : "ว่าง",
       ws_path: "/ws",
       recommended: false,
       channels: [
@@ -521,11 +672,7 @@ function buildServersSnapshot() {
 function safeResolveStatic(urlPath) {
   const cleanUrl = (urlPath || "/").split("?")[0].split("#")[0];
   let rel;
-  try {
-    rel = decodeURIComponent(cleanUrl);
-  } catch {
-    return null;
-  }
+  try { rel = decodeURIComponent(cleanUrl); } catch { return null; }
   if (rel.includes("\0")) return null;
   if (rel === "/" || rel === "") rel = "/index.html";
   const candidate = path.resolve(WEB_DIR, "." + rel);
@@ -544,31 +691,7 @@ function renderGoogleResultHtml(ok, title, detail) {
   const badgeBorder = ok ? "#10b981" : "#f43f5e";
   const badgeText = ok ? "เข้าสู่ระบบสำเร็จ" : "ไม่สามารถเข้าสู่ระบบได้";
   const autoCloseScript = ok ? `<script>setTimeout(() => { try { window.close(); } catch {} }, 1200);</script>` : "";
-  return `<!doctype html>
-<html lang="th">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${escapeHtml(title)} · Thai Legends Online</title>
-  <style>
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0d0a08; color:#f7edd4; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
-    .card { max-width:480px; width:100%; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:24px 28px; box-shadow:0 20px 60px rgba(0,0,0,.6); text-align:center; }
-    .badge { display:inline-block; padding:4px 12px; border-radius:999px; background:${badgeBg}; color:${badgeColor}; border:1px solid ${badgeBorder}; font-size:12px; font-weight:600; margin-bottom:14px; }
-    h1 { margin:0 0 10px; font-size:20px; color:#fde68a; }
-    p { line-height:1.6; color:#dfd4be; font-size:14px; margin:0 0 18px; }
-    button { padding:10px 18px; border-radius:8px; background:#b45309; color:#fff8e0; border:1px solid #f59e0b; font-weight:600; font-size:14px; cursor:pointer; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="badge">${badgeText}</div>
-    <h1>${escapeHtml(title)}</h1>
-    <p>${escapeHtml(detail)}</p>
-    <button onclick="window.close()">ปิดหน้าต่างนี้</button>
-  </div>
-  ${autoCloseScript}
-</body>
-</html>`;
+  return `<!doctype html><html lang="th"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(title)} · Thai Legends Online</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0d0a08;color:#f7edd4;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}.card{max-width:480px;width:100%;background:#17120e;border:1px solid #c99c46;border-radius:12px;padding:24px 28px;text-align:center}.badge{display:inline-block;padding:4px 12px;border-radius:999px;background:${badgeBg};color:${badgeColor};border:1px solid ${badgeBorder};font-size:12px;font-weight:600;margin-bottom:14px}h1{margin:0 0 10px;font-size:20px;color:#fde68a}p{line-height:1.6;color:#dfd4be;font-size:14px;margin:0 0 18px}button{padding:10px 18px;border-radius:8px;background:#b45309;color:#fff8e0;border:1px solid #f59e0b;font-weight:600;font-size:14px;cursor:pointer}</style></head><body><div class="card"><div class="badge">${badgeText}</div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p><button onclick="window.close()">ปิดหน้าต่างนี้</button></div>${autoCloseScript}</body></html>`;
 }
 
 function renderStatusHtml(req) {
@@ -576,242 +699,29 @@ function renderStatusHtml(req) {
   const webClientUrl = String(process.env.WEB_CLIENT_URL || "https://armmer1141-thai-legends-online.static.hf.space/").trim();
   const db = readAccountsDb();
   const accountCount = Object.keys(db.accounts || {}).length;
-  return `<!doctype html>
-<html lang="th">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Thai Legends Online · Cloud Auth & Server Gateway</title>
-  <style>
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0d0a08; color:#f7edd4; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
-    .card { max-width:580px; width:100%; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:24px 28px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
-    h1 { margin:0 0 8px; font-size:22px; color:#fde68a; }
-    .badge { display:inline-block; padding:4px 10px; border-radius:999px; background:#143622; color:#6ee7b7; border:1px solid #10b981; font-size:12px; font-weight:600; margin-bottom:16px; }
-    p { line-height:1.6; color:#dfd4be; font-size:14px; }
-    .box { background:#0b0907; border:1px solid #594423; border-radius:8px; padding:12px 14px; font-family:monospace; color:#fef08a; font-size:13px; word-break:break-all; margin:12px 0; }
-    a.btn { display:inline-block; margin-top:10px; margin-right:8px; padding:10px 16px; border-radius:8px; background:#b45309; color:#fff8e0; text-decoration:none; font-weight:600; font-size:14px; }
-    a.btn.sec { background:#1e293b; border:1px solid #475569; }
-    ul { margin:14px 0 0; padding-left:18px; color:#cbbda4; font-size:13px; line-height:1.7; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="badge">ONLINE · พร้อมเชื่อมต่อ</div>
-    <h1>Thai Legends Online · Cloud Gateway</h1>
-    <p>เซิร์ฟเวอร์ระบบ Login / สมัครสมาชิก / รีเซ็ตรหัสผ่าน / รายชื่อเซิร์ฟเวอร์ กำลังทำงานปกติ (จำนวนบัญชีที่สมัครแล้ว: <b>${accountCount}</b>)</p>
-    <div class="box">${escapeHtml(originUrl)}</div>
-    <a class="btn" href="${escapeHtml(webClientUrl)}" target="_blank">เข้าเล่นผ่านเว็บ</a>
-    <a class="btn sec" href="/admin">หน้าจัดการแอดมิน (/admin)</a>
-    <ul>
-      <li>สถานะระบบ: <a href="/healthz" style="color:#fde68a">/healthz</a></li>
-      <li>รายชื่อเซิร์ฟเวอร์: <a href="/api/servers" style="color:#fde68a">/api/servers</a></li>
-      <li>นโยบายความเป็นส่วนตัว: <a href="/privacy" style="color:#fde68a">/privacy</a> · เงื่อนไขการใช้งาน: <a href="/terms" style="color:#fde68a">/terms</a></li>
-    </ul>
-  </div>
-</body>
-</html>`;
+  return `<!doctype html><html lang="th"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>Thai Legends Online · Cloud Auth & Server Gateway</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0d0a08;color:#f7edd4;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}.card{max-width:580px;width:100%;background:#17120e;border:1px solid #c99c46;border-radius:12px;padding:24px 28px}h1{margin:0 0 8px;font-size:22px;color:#fde68a}.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#143622;color:#6ee7b7;border:1px solid #10b981;font-size:12px;font-weight:600;margin-bottom:16px}p{line-height:1.6;color:#dfd4be;font-size:14px}.box{background:#0b0907;border:1px solid #594423;border-radius:8px;padding:12px 14px;font-family:monospace;color:#fef08a;font-size:13px;word-break:break-all;margin:12px 0}a.btn{display:inline-block;margin-top:10px;margin-right:8px;padding:10px 16px;border-radius:8px;background:#b45309;color:#fff8e0;text-decoration:none;font-weight:600;font-size:14px}a.btn.sec{background:#1e293b;border:1px solid #475569}ul{margin:14px 0 0;padding-left:18px;color:#cbbda4;font-size:13px;line-height:1.7}</style></head><body><div class="card"><div class="badge">ONLINE · พร้อมเชื่อมต่อ</div><h1>Thai Legends Online · Cloud Gateway</h1><p>เซิร์ฟเวอร์ระบบ Login / GM Command Center / Live Sync กำลังทำงานปกติ (จำนวนบัญชีที่สมัครแล้ว: <b>${accountCount}</b>)</p><div class="box">${escapeHtml(originUrl)}</div><a class="btn" href="${escapeHtml(webClientUrl)}" target="_blank">เข้าเล่นผ่านเว็บ</a><a class="btn sec" href="/admin">เข้าศูนย์บัญชาการ GM (/admin)</a><ul><li>สถานะระบบ: <a href="/healthz" style="color:#fde68a">/healthz</a></li><li>รายชื่อเซิร์ฟเวอร์: <a href="/api/servers" style="color:#fde68a">/api/servers</a></li><li>นโยบายความเป็นส่วนตัว: <a href="/privacy" style="color:#fde68a">/privacy</a> · เงื่อนไขการใช้งาน: <a href="/terms" style="color:#fde68a">/terms</a></li></ul></div></body></html>`;
 }
 
 function renderLegalHtml(kind) {
   const isPrivacy = kind === "privacy";
   const title = isPrivacy ? "Privacy Policy · นโยบายความเป็นส่วนตัว" : "Terms of Service · ข้อกำหนดการใช้งาน";
   const body = isPrivacy
-    ? `<h2>การเก็บและใช้งานข้อมูล · Data Usage</h2>
-       <p>Thai Legends Online เก็บข้อมูลเท่าที่จำเป็นสำหรับการยืนยันตัวตนและการบันทึกตัวละครในเกม ได้แก่:</p>
-       <ul>
-         <li>ชื่อบัญชี (Username) หรือชื่อบัญชีที่สร้างจาก Google Sign-In</li>
-         <li>อีเมลหรือคำช่วยจำ (Recovery Hint) สำหรับใช้กู้คืนรหัสผ่าน</li>
-         <li>ข้อมูลความคืบหน้าตัวละคร (ช่องตัวละคร ชื่อ อาชีพ เลเวล และเงินสุวรรณ)</li>
-       </ul>
-       <p>เมื่อเข้าสู่ระบบด้วย Google ระบบจะร้องขอเฉพาะสิทธิ์พื้นฐาน <code>openid</code>, <code>email</code> และ <code>profile</code> เพื่อสร้างและผูกบัญชีผู้เล่นเท่านั้น ไม่มีการอ่านข้อมูลส่วนตัวอื่นหรือส่งต่อให้บุคคลที่สาม</p>
-       <p>หากต้องการลบข้อมูลบัญชี สามารถติดต่อผู้ดูแลระบบผ่านอีเมลผู้พัฒนา <code>armmerhammer@gmail.com</code></p>`
-    : `<h2>ข้อกำหนดการให้บริการ · Service Terms</h2>
-       <p>การใช้งาน Thai Legends Online (ทั้งเวอร์ชัน Web และ Desktop) อยู่ภายใต้ข้อกำหนดดังนี้:</p>
-       <ul>
-         <li>ผู้เล่นต้องใช้บัญชีอย่างสุจริต ห้ามใช้บอท โปรแกรมโกง หรือโจมตีเซิร์ฟเวอร์</li>
-         <li>ผู้ดูแลระบบขอสงวนสิทธิ์ในการระงับบัญชีที่ละเมิดกฎหรือรบกวนผู้เล่นอื่น</li>
-         <li>บริการเกมและระบบบันทึกตัวละครให้บริการตามสภาพ ("AS IS") สำหรับการทดสอบและเล่นเกม</li>
-       </ul>
-       <p>ติดต่อผู้ดูแลระบบ: <code>armmerhammer@gmail.com</code></p>`;
+    ? `<h2>การเก็บและใช้งานข้อมูล · Data Usage</h2><p>Thai Legends Online เก็บข้อมูลเท่าที่จำเป็นสำหรับการยืนยันตัวตนและการบันทึกตัวละครในเกม ได้แก่ ชื่อบัญชี อีเมล/คำช่วยจำ และข้อมูลตัวละคร</p><p>สำหรับ Google Sign-In ระบบร้องขอเฉพาะสิทธิ์พื้นฐาน <code>openid</code>, <code>email</code> และ <code>profile</code> เท่านั้น ไม่มีการส่งต่อข้อมูลให้บุคคลที่สาม</p><p>ติดต่อผู้พัฒนา: <code>armmerhammer@gmail.com</code></p>`
+    : `<h2>ข้อกำหนดการให้บริการ · Service Terms</h2><ul><li>ห้ามใช้บอท โปรแกรมโกง หรือโจมตีเซิร์ฟเวอร์</li><li>ผู้ดูแลระบบและ GM มีสิทธิ์ระงับบัญชีหรือปิดแชทผู้ที่ละเมิดกฎ</li></ul><p>ติดต่อ: <code>armmerhammer@gmail.com</code></p>`;
   const webClientUrl = String(process.env.WEB_CLIENT_URL || "https://armmer1141-thai-legends-online.static.hf.space/").trim();
-  return `<!doctype html>
-<html lang="th">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${escapeHtml(title)} · Thai Legends Online</title>
-  <style>
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0d0a08; color:#f7edd4; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
-    .card { max-width:680px; width:100%; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:28px 32px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
-    h1 { margin:0 0 12px; font-size:22px; color:#fde68a; }
-    h2 { margin:18px 0 8px; font-size:16px; color:#f5d78e; }
-    p, li { line-height:1.7; color:#dfd4be; font-size:14px; }
-    code { background:#0b0907; padding:2px 6px; border-radius:4px; color:#fef08a; }
-    a.btn { display:inline-block; margin-top:16px; padding:9px 16px; border-radius:8px; background:#b45309; color:#fff8e0; text-decoration:none; font-weight:600; font-size:13px; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Thai Legends Online · ${escapeHtml(title)}</h1>
-    ${body}
-    <a class="btn" href="${escapeHtml(webClientUrl)}">กลับไปหน้าเกม</a>
-  </div>
-</body>
-</html>`;
+  return `<!doctype html><html lang="th"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(title)} · Thai Legends Online</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0d0a08;color:#f7edd4;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}.card{max-width:680px;width:100%;background:#17120e;border:1px solid #c99c46;border-radius:12px;padding:28px 32px}h1{margin:0 0 12px;font-size:22px;color:#fde68a}h2{margin:18px 0 8px;font-size:16px;color:#f5d78e}p,li{line-height:1.7;color:#dfd4be;font-size:14px}code{background:#0b0907;padding:2px 6px;border-radius:4px;color:#fef08a}a.btn{display:inline-block;margin-top:16px;padding:9px 16px;border-radius:8px;background:#b45309;color:#fff8e0;text-decoration:none;font-weight:600;font-size:13px}</style></head><body><div class="card"><h1>Thai Legends Online · ${escapeHtml(title)}</h1>${body}<a class="btn" href="${escapeHtml(webClientUrl)}">กลับไปหน้าเกม</a></div></body></html>`;
 }
 
 function renderAdminLoginHtml(errorMessage = "") {
   const errHtml = errorMessage
     ? `<p style="color:#fda4af;background:#3b1219;border:1px solid #f43f5e;padding:8px 12px;border-radius:8px;font-size:13px">${escapeHtml(errorMessage)}</p>`
     : "";
-  return `<!doctype html>
-<html lang="th">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Admin Login · Thai Legends Online</title>
-  <style>
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0d0a08; color:#fde68a; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
-    .card { width:100%; max-width:380px; background:#17120e; border:1px solid #c99c46; padding:24px 26px; border-radius:12px; box-shadow:0 20px 60px rgba(0,0,0,.6); }
-    h2 { margin:0 0 8px; font-size:20px; }
-    p { margin:0 0 14px; color:#dfd4be; font-size:13px; }
-    input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #7c5f2b; background:#0b0907; color:#fef08a; font-size:14px; margin-bottom:12px; }
-    button { width:100%; padding:10px 14px; border-radius:8px; background:#b45309; color:#fff8e0; border:1px solid #f59e0b; font-weight:600; font-size:14px; cursor:pointer; }
-  </style>
-</head>
-<body>
-  <form class="card" method="POST" action="/admin/login">
-    <h2>Admin · Thai Legends Online</h2>
-    <p>กรอกรหัสผ่านผู้ดูแลระบบ (ตั้งค่าไว้ใน Render Env: ADMIN_KEY)</p>
-    ${errHtml}
-    <input name="key" type="password" placeholder="รหัสแอดมิน" autocomplete="current-password" required />
-    <button type="submit">เข้าสู่แผงควบคุมแอดมิน</button>
-  </form>
-</body>
-</html>`;
+  return `<!doctype html><html lang="th"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>GM Login · Thai Legends Online</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#0d0a08;color:#fde68a;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}.card{width:100%;max-width:380px;background:#17120e;border:1px solid #c99c46;padding:24px 26px;border-radius:12px}h2{margin:0 0 8px;font-size:20px}p{margin:0 0 14px;color:#dfd4be;font-size:13px}input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #7c5f2b;background:#0b0907;color:#fef08a;font-size:14px;margin-bottom:12px}button{width:100%;padding:10px 14px;border-radius:8px;background:#b45309;color:#fff8e0;border:1px solid #f59e0b;font-weight:600;font-size:14px;cursor:pointer}</style></head><body><form class="card" method="POST" action="/admin/login"><h2>GM Command Center</h2><p>กรอกรหัสผ่านผู้ดูแลระบบ (ADMIN_KEY)</p>${errHtml}<input name="key" type="password" placeholder="รหัสแอดมิน" autocomplete="current-password" required /><button type="submit">เข้าสู่ศูนย์บัญชาการ GM</button></form></body></html>`;
 }
 
-function renderAdminHtml(csrfToken, db) {
-  const accounts = Object.entries(db.accounts || {});
-  const rows = accounts.map(([dbKey, acc]) => {
-    const chars = Array.isArray(acc.characters) ? acc.characters : [];
-    const status = acc.status || "active";
-    const statusBadge = status === "active"
-      ? `<span style="color:#6ee7b7">ใช้งานได้ (active)</span>`
-      : status === "pending"
-      ? `<span style="color:#fde68a">รออนุมัติ (pending)</span>`
-      : `<span style="color:#fda4af">ถูกระงับ (${escapeHtml(status)})</span>`;
-    const safeKey = escapeHtml(dbKey);
-    const safeUser = escapeHtml(acc.username || dbKey);
-    return `<tr class="acc-row" data-search="${escapeHtml((acc.username || "") + " " + (acc.recovery_hint || "") + " " + status).toLowerCase()}">
-      <td><b>${safeUser}</b><br><small style="color:#94a3b8">${escapeHtml(acc.auth_provider || "password")}</small></td>
-      <td>${escapeHtml(acc.recovery_hint || "-")}</td>
-      <td>${statusBadge}</td>
-      <td>${chars.length} ตัว</td>
-      <td>${escapeHtml(String(acc.created_at || "").slice(0, 19).replace("T", " "))}</td>
-      <td>
-        <button type="button" data-action="approve" data-key="${safeKey}" data-user="${safeUser}">อนุมัติ</button>
-        <button type="button" data-action="ban" data-key="${safeKey}" data-user="${safeUser}">แบน</button>
-        <button type="button" data-action="reset_password" data-key="${safeKey}" data-user="${safeUser}">รีเซ็ตรหัส</button>
-        <button type="button" data-action="revoke_sessions" data-key="${safeKey}" data-user="${safeUser}">เตะออก</button>
-        <button type="button" class="danger" data-action="delete" data-key="${safeKey}" data-user="${safeUser}">ลบบัญชี</button>
-      </td>
-    </tr>`;
-  }).join("");
-
-  return `<!doctype html>
-<html lang="th">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Admin · Thai Legends Online</title>
-  <style>
-    body { margin:0; font-family: system-ui, sans-serif; background:#0d0a08; color:#f7edd4; padding:24px; }
-    .wrap { max-width:1080px; margin:0 auto; background:#17120e; border:1px solid #c99c46; border-radius:12px; padding:20px 24px; }
-    .topbar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-    h1 { margin:0; color:#fde68a; font-size:20px; }
-    .controls { display:flex; gap:10px; align-items:center; margin-top:12px; flex-wrap:wrap; }
-    input.search { flex:1; min-width:220px; padding:8px 12px; border-radius:8px; border:1px solid #594423; background:#0b0907; color:#fef08a; font-size:13px; }
-    table { width:100%; border-collapse:collapse; margin-top:14px; font-size:13px; }
-    th, td { border-bottom:1px solid #33291f; padding:10px 8px; text-align:left; vertical-align:top; }
-    th { color:#fde68a; }
-    button { background:#271e15; color:#fde68a; border:1px solid #b48a3c; border-radius:6px; padding:5px 9px; cursor:pointer; margin:2px 4px 2px 0; font-size:12px; }
-    button:hover { background:#452c16; }
-    button.danger { background:#3b1219; color:#fda4af; border-color:#be123c; }
-    button.danger:hover { background:#5c1926; }
-    .logout { background:#1e293b; color:#e2e8f0; border-color:#475569; }
-  </style>
-</head>
-<body>
-  <div class="wrap" id="adminRoot" data-csrf="${escapeHtml(csrfToken)}">
-    <div class="topbar">
-      <h1>แผงควบคุมแอดมิน · Thai Legends Online</h1>
-      <form method="POST" action="/admin/logout" style="margin:0">
-        <button type="submit" class="logout">ออกจากระบบแอดมิน</button>
-      </form>
-    </div>
-    <p style="color:#cbd5e1;font-size:13px">โหมดสมัครปัจจุบัน: <b>${REQUIRE_ADMIN_APPROVAL ? "ต้องรอแอดมินกดอนุมัติ" : "สมัครแล้วเข้าเล่นได้ทันที (Auto-Approve)"}</b> · จำนวนบัญชีทั้งหมด: <b>${accounts.length}</b></p>
-    <div class="controls">
-      <input id="searchBox" class="search" type="search" placeholder="ค้นหาไอดี / อีเมล / สถานะ..." />
-    </div>
-    <table>
-      <thead><tr><th>ไอดี</th><th>คำช่วยจำ/อีเมล</th><th>สถานะ</th><th>ตัวละคร</th><th>วันที่สมัคร</th><th>จัดการ</th></tr></thead>
-      <tbody id="accountsBody">${rows || '<tr><td colspan="6" style="text-align:center;color:#94a3b8">ยังไม่มีผู้สมัคร</td></tr>'}</tbody>
-    </table>
-  </div>
-  <script>
-    const root = document.getElementById('adminRoot');
-    const csrf = root ? root.dataset.csrf : '';
-    const searchBox = document.getElementById('searchBox');
-    if (searchBox) {
-      searchBox.addEventListener('input', () => {
-        const q = searchBox.value.trim().toLowerCase();
-        document.querySelectorAll('#accountsBody tr.acc-row').forEach((tr) => {
-          const hay = tr.dataset.search || '';
-          tr.style.display = !q || hay.includes(q) ? '' : 'none';
-        });
-      });
-    }
-    const tbody = document.getElementById('accountsBody');
-    if (tbody) {
-      tbody.addEventListener('click', async (ev) => {
-        const btn = ev.target.closest('button[data-action]');
-        if (!btn) return;
-        const action = btn.dataset.action;
-        const dbKey = btn.dataset.key;
-        const uname = btn.dataset.user || dbKey;
-        let extra = {};
-        if (action === 'reset_password') {
-          const npw = prompt('กรอกรหัสผ่านใหม่สำหรับ ' + uname + ' (4-64 ตัว):');
-          if (!npw) return;
-          extra.new_password = npw;
-        } else if (action === 'delete') {
-          if (!confirm('ยืนยันการลบบัญชี ' + uname + ' ถาวรหรือไม่?')) return;
-        }
-        const r = await fetch('/api/admin/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Admin-Csrf': csrf },
-          body: JSON.stringify({ account_key: dbKey, username: uname, action, ...extra })
-        });
-        const j = await r.json();
-        alert(j.message || j.error || 'เสร็จสิ้น');
-        location.reload();
-      });
-    }
-  </script>
-</body>
-</html>`;
-}
-
-function sendRateLimited(req, res, retryAfterSec, isAdminRoute = false) {
-  jsonResponse(
-    req,
-    res,
-    429,
-    { ok: false, error: `ส่งคำขอถี่เกินไป กรุณารออีก ${retryAfterSec} วินาที` },
-    { "Retry-After": String(retryAfterSec), "Cache-Control": "no-store" },
-    isAdminRoute
-  );
+function sendRateLimited(req, res, retryAfterSec, clientIp, label, isAdminRoute = false) {
+  recordSecurityAlert("rate_limit", clientIp, `Rate limit exceeded on ${label}`);
+  jsonResponse(req, res, 429, { ok: false, error: `ส่งคำขอถี่เกินไป กรุณารออีก ${retryAfterSec} วินาที` }, { "Retry-After": String(retryAfterSec), "Cache-Control": "no-store" }, isAdminRoute);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -821,12 +731,17 @@ const server = http.createServer(async (req, res) => {
   const clientIp = getClientIp(req);
 
   if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      ...securityHeaders(false),
-      ...getCorsHeaders(req, isAdminRoute),
-    });
+    res.writeHead(204, { ...securityHeaders(false), ...getCorsHeaders(req, isAdminRoute) });
     res.end();
     return;
+  }
+
+  if (!isAdminRoute) {
+    const srvState = readServerState();
+    if (Array.isArray(srvState.ip_blacklist) && srvState.ip_blacklist.includes(clientIp)) {
+      jsonResponse(req, res, 403, { ok: false, error: "IP ของคุณถูกระงับการใช้งานโดยผู้ดูแลระบบ" }, { "Cache-Control": "no-store" });
+      return;
+    }
   }
 
   if (urlPath === "/healthz" && req.method === "GET") {
@@ -840,42 +755,46 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (urlPath === "/privacy" && req.method === "GET") {
-    htmlResponse(res, 200, renderLegalHtml("privacy"));
-    return;
-  }
-
-  if (urlPath === "/terms" && req.method === "GET") {
-    htmlResponse(res, 200, renderLegalHtml("terms"));
-    return;
-  }
+  if (urlPath === "/privacy" && req.method === "GET") { htmlResponse(res, 200, renderLegalHtml("privacy")); return; }
+  if (urlPath === "/terms" && req.method === "GET") { htmlResponse(res, 200, renderLegalHtml("terms")); return; }
 
   if (urlPath === "/api/auth/config" && req.method === "GET") {
+    const st = readServerState();
     jsonResponse(req, res, 200, {
       ok: true,
       googleEnabled: Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
       googleClientId: GOOGLE_CLIENT_ID,
-      requireApproval: REQUIRE_ADMIN_APPROVAL,
+      requireApproval: st.require_approval,
+      maintenance: st.maintenance,
+      maintenanceMessage: st.maintenance_message,
+      motd: st.motd,
+      rates: { exp_rate: st.exp_rate, drop_rate: st.drop_rate, event_name: st.event_name },
     }, { "Cache-Control": "no-store" });
     return;
   }
 
   if (urlPath === "/api/auth/me" && req.method === "GET") {
     const db = readAccountsDb();
-    const acc = getBearerAccount(req, db);
-    if (!acc) {
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) {
       jsonResponse(req, res, 401, { ok: false, error: "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    const st = readServerState();
+    if (st.maintenance && (bearer.acc.role || "player") !== "gm") {
+      jsonResponse(req, res, 503, { ok: false, error: st.maintenance_message }, { "Cache-Control": "no-store" });
       return;
     }
     jsonResponse(req, res, 200, {
       ok: true,
       account: {
-        id: acc.id,
-        username: acc.username,
-        status: acc.status || "active",
-        auth_provider: acc.auth_provider || "password",
+        id: bearer.acc.id,
+        username: bearer.acc.username,
+        status: bearer.acc.status || "active",
+        role: bearer.acc.role || "player",
+        auth_provider: bearer.acc.auth_provider || "password",
       },
-      characters: Array.isArray(acc.characters) ? acc.characters : [],
+      characters: Array.isArray(bearer.acc.characters) ? bearer.acc.characters : [],
     }, { "Cache-Control": "no-store" });
     return;
   }
@@ -888,7 +807,7 @@ const server = http.createServer(async (req, res) => {
     }
     const state = String(fullUrl.searchParams.get("state") || "").trim();
     if (!GOOGLE_STATE_RE.test(state)) {
-      htmlResponse(res, 400, renderGoogleResultHtml(false, "คำขอไม่ถูกต้อง", "รหัส state สำหรับเชื่อมต่อ Google ไม่ถูกต้อง กรุณากดจากในเกมใหม่อีกครั้ง"));
+      htmlResponse(res, 400, renderGoogleResultHtml(false, "คำขอไม่ถูกต้อง", "รหัส state สำหรับเชื่อมต่อ Google ไม่ถูกต้อง"));
       return;
     }
     prunePendingGoogleAuth();
@@ -897,17 +816,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (pendingGoogleAuth.size >= PENDING_GOOGLE_MAX) {
-      htmlResponse(res, 503, renderGoogleResultHtml(false, "เซิร์ฟเวอร์มีคำขอหนาแน่น", "กรุณารอสักครู่แล้วลองกดเข้าสู่ระบบใหม่อีกครั้ง"));
+      htmlResponse(res, 503, renderGoogleResultHtml(false, "เซิร์ฟเวอร์มีคำขอหนาแน่น", "กรุณารอสักครู่แล้วลองใหม่"));
       return;
     }
     if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
-      pendingGoogleAuth.set(state, {
-        pending: false,
-        ok: false,
-        error: "ยังไม่ได้ตั้งค่า GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET บนเซิร์ฟเวอร์ Render",
-        expiresAt: Date.now() + 120_000,
-      });
-      htmlResponse(res, 501, renderGoogleResultHtml(false, "ยังไม่เปิดใช้งาน Google Login", "เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า GOOGLE_CLIENT_ID หรือ GOOGLE_CLIENT_SECRET กรุณากลับไปสมัครด้วยไอดีและรหัสผ่านในเกมก่อนครับ"));
+      pendingGoogleAuth.set(state, { pending: false, ok: false, error: "ยังไม่ได้ตั้งค่า Google OAuth", expiresAt: Date.now() + 120_000 });
+      htmlResponse(res, 501, renderGoogleResultHtml(false, "ยังไม่เปิดใช้งาน Google Login", "กรุณาสมัครด้วยไอดีและรหัสผ่านในเกมก่อนครับ"));
       return;
     }
     pendingGoogleAuth.set(state, { pending: true, ok: true, expiresAt: Date.now() + 5 * 60_000 });
@@ -919,11 +833,7 @@ const server = http.createServer(async (req, res) => {
     authUrl.searchParams.set("scope", "openid email profile");
     authUrl.searchParams.set("state", state);
     authUrl.searchParams.set("prompt", "select_account");
-    res.writeHead(302, {
-      Location: authUrl.toString(),
-      "Cache-Control": "no-store",
-      ...securityHeaders(false),
-    });
+    res.writeHead(302, { Location: authUrl.toString(), "Cache-Control": "no-store", ...securityHeaders(false) });
     res.end();
     return;
   }
@@ -936,9 +846,7 @@ const server = http.createServer(async (req, res) => {
     const validState = GOOGLE_STATE_RE.test(state);
     if (oauthErr || !code || !validState) {
       const msg = oauthErr === "access_denied" ? "ยกเลิกการเข้าสู่ระบบด้วย Google" : "ยืนยันตัวตนกับ Google ไม่สำเร็จ";
-      if (validState) {
-        pendingGoogleAuth.set(state, { pending: false, ok: false, error: msg, expiresAt: Date.now() + 120_000 });
-      }
+      if (validState) pendingGoogleAuth.set(state, { pending: false, ok: false, error: msg, expiresAt: Date.now() + 120_000 });
       htmlResponse(res, 400, renderGoogleResultHtml(false, "เข้าสู่ระบบด้วย Google ไม่สำเร็จ", `${msg} สามารถปิดหน้านี้และกลับไปที่เกมได้`));
       return;
     }
@@ -967,17 +875,13 @@ const server = http.createServer(async (req, res) => {
         const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(tokenData.id_token))}`);
         if (verifyRes.ok) {
           payload = await verifyRes.json();
-          if (payload.aud !== GOOGLE_CLIENT_ID || !GOOGLE_ISSUERS.has(String(payload.iss || ""))) {
-            payload = null;
-          }
+          if (payload.aud !== GOOGLE_CLIENT_ID || !GOOGLE_ISSUERS.has(String(payload.iss || ""))) payload = null;
         }
       } else if (tokenData.access_token) {
         const userRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
           headers: { Authorization: `Bearer ${String(tokenData.access_token)}` },
         });
-        if (userRes.ok) {
-          payload = await userRes.json();
-        }
+        if (userRes.ok) payload = await userRes.json();
       }
       if (!payload || !payload.sub) {
         const msg = "ตรวจสอบข้อมูลบัญชี Google ไม่สำเร็จ";
@@ -985,7 +889,7 @@ const server = http.createServer(async (req, res) => {
         htmlResponse(res, 401, renderGoogleResultHtml(false, "ยืนยันตัวตนไม่สำเร็จ", msg));
         return;
       }
-      const result = upsertGoogleAccount(payload);
+      const result = upsertGoogleAccount(payload, clientIp);
       if (!result.ok) {
         pendingGoogleAuth.set(state, { pending: false, ok: false, error: result.error, expiresAt: Date.now() + 120_000 });
         htmlResponse(res, result.status || 403, renderGoogleResultHtml(false, "ไม่สามารถเข้าเล่นได้", result.error));
@@ -999,15 +903,7 @@ const server = http.createServer(async (req, res) => {
         characters: result.characters,
         expiresAt: Date.now() + 5 * 60_000,
       });
-      htmlResponse(
-        res,
-        200,
-        renderGoogleResultHtml(
-          true,
-          "เข้าสู่ระบบด้วย Google สำเร็จ!",
-          `ยินดีต้อนรับ ${result.account.username} — กลับไปที่หน้าต่างเกมได้เลย (หน้าต่างนี้จะปิดอัตโนมัติ)`
-        )
-      );
+      htmlResponse(res, 200, renderGoogleResultHtml(true, "เข้าสู่ระบบด้วย Google สำเร็จ!", `ยินดีต้อนรับ ${result.account.username} — กลับไปที่หน้าต่างเกมได้เลย`));
     } catch (err) {
       pendingGoogleAuth.set(state, { pending: false, ok: false, error: err.message, expiresAt: Date.now() + 120_000 });
       htmlResponse(res, 500, renderGoogleResultHtml(false, "เกิดข้อผิดพลาด", err.message));
@@ -1044,18 +940,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (urlPath === "/api/servers" && req.method === "GET") {
-    jsonResponse(req, res, 200, {
-      ok: true,
-      godotReady,
-      servers: buildServersSnapshot(),
-    });
+    jsonResponse(req, res, 200, { ok: true, godotReady, servers: buildServersSnapshot() });
     return;
   }
 
   if (urlPath === "/api/auth/register" && req.method === "POST") {
     const rl = checkRateLimit(`auth_register:${clientIp}`, 10, 60 * 60_000);
-    if (!rl.allowed) {
-      sendRateLimited(req, res, rl.retryAfterSec);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "register"); return; }
+    const st = readServerState();
+    if (st.maintenance) {
+      jsonResponse(req, res, 503, { ok: false, error: st.maintenance_message }, { "Cache-Control": "no-store" });
       return;
     }
     try {
@@ -1078,17 +972,21 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const accountId = crypto.randomUUID();
-      const initialStatus = REQUIRE_ADMIN_APPROVAL ? "pending" : "active";
+      const initialStatus = st.require_approval ? "pending" : "active";
       db.accounts[key] = {
         id: accountId,
         username: rawUser,
         password_hash: hashPassword(password),
         recovery_hint: recoveryHint,
         auth_provider: "password",
+        role: "player",
         status: initialStatus,
         token_version: 1,
+        last_ip: clientIp,
         created_at: new Date().toISOString(),
         characters: [],
+        mailbox: [],
+        pending_commands: [],
       };
       writeAccountsDb(db);
       if (initialStatus === "pending") {
@@ -1105,7 +1003,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         pending: false,
         token,
-        account: { id: accountId, username: rawUser, status: "active", auth_provider: "password", created_at: db.accounts[key].created_at },
+        account: { id: accountId, username: rawUser, status: "active", role: "player", auth_provider: "password", created_at: db.accounts[key].created_at },
         characters: [],
       }, { "Cache-Control": "no-store" });
     } catch (err) {
@@ -1116,10 +1014,7 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/auth/login" && req.method === "POST") {
     const rl = checkRateLimit(`auth_login:${clientIp}`, 20, 15 * 60_000);
-    if (!rl.allowed) {
-      sendRateLimited(req, res, rl.retryAfterSec);
-      return;
-    }
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "login"); return; }
     try {
       const body = await readJsonBody(req);
       const rawUser = String(body.username || "").trim();
@@ -1131,14 +1026,23 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(req, res, 401, { ok: false, error: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" }, { "Cache-Control": "no-store" });
         return;
       }
+      checkAutoUnban(acc, db);
+      const st = readServerState();
+      if (st.maintenance && (acc.role || "player") !== "gm") {
+        jsonResponse(req, res, 503, { ok: false, error: st.maintenance_message }, { "Cache-Control": "no-store" });
+        return;
+      }
       if (acc.status === "pending") {
         jsonResponse(req, res, 403, { ok: false, error: "บัญชีนี้อยู่ระหว่างรอแอดมินกดอนุมัติ (/admin)" }, { "Cache-Control": "no-store" });
         return;
       }
       if (acc.status === "banned") {
-        jsonResponse(req, res, 403, { ok: false, error: "บัญชีนี้ถูกระงับการใช้งาน" }, { "Cache-Control": "no-store" });
+        recordSecurityAlert("banned_login", clientIp, `Banned account login attempt: ${acc.username}`);
+        jsonResponse(req, res, 403, { ok: false, error: `บัญชีนี้ถูกระงับการใช้งาน${acc.ban_reason ? " (" + acc.ban_reason + ")" : ""}` }, { "Cache-Control": "no-store" });
         return;
       }
+      acc.last_ip = clientIp;
+      writeAccountsDb(db);
       const token = signToken({
         sub: key,
         id: acc.id,
@@ -1148,7 +1052,7 @@ const server = http.createServer(async (req, res) => {
       jsonResponse(req, res, 200, {
         ok: true,
         token,
-        account: { id: acc.id, username: acc.username, status: acc.status || "active", auth_provider: acc.auth_provider || "password", created_at: acc.created_at },
+        account: { id: acc.id, username: acc.username, status: acc.status || "active", role: acc.role || "player", auth_provider: acc.auth_provider || "password", created_at: acc.created_at },
         characters: Array.isArray(acc.characters) ? acc.characters : [],
       }, { "Cache-Control": "no-store" });
     } catch (err) {
@@ -1159,10 +1063,7 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/auth/reset-password" && req.method === "POST") {
     const rl = checkRateLimit(`auth_reset:${clientIp}`, 5, 15 * 60_000);
-    if (!rl.allowed) {
-      sendRateLimited(req, res, rl.retryAfterSec);
-      return;
-    }
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "reset-password"); return; }
     try {
       const body = await readJsonBody(req);
       const rawUser = String(body.username || "").trim();
@@ -1224,16 +1125,72 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(req, res, 401, { ok: false, error: "Google Client ID หรือ Issuer ไม่ตรงกับเซิร์ฟเวอร์" }, { "Cache-Control": "no-store" });
         return;
       }
-      const result = upsertGoogleAccount(payload);
+      const result = upsertGoogleAccount(payload, clientIp);
       if (!result.ok) {
         jsonResponse(req, res, result.status || 403, { ok: false, error: result.error }, { "Cache-Control": "no-store" });
         return;
       }
+      jsonResponse(req, res, 200, { ok: true, token: result.token, account: result.account, characters: result.characters }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  // PLAYER LIVE SYNC / GM MAIL / COMMANDS / CHAT / REDEEM
+  if (urlPath === "/api/player/sync" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) {
+      jsonResponse(req, res, 401, { ok: false, kicked: true, error: "บัญชีถูกออกจากระบบหรือหมดอายุ" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    const { acc } = bearer;
+    const st = readServerState();
+    if (st.maintenance && (acc.role || "player") !== "gm") {
+      jsonResponse(req, res, 503, { ok: false, maintenance: true, error: st.maintenance_message }, { "Cache-Control": "no-store" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      acc.last_seen_at = new Date().toISOString();
+      acc.last_ip = clientIp;
+      const liveLevel = Math.min(60, Math.max(1, Math.trunc(Number(body.level || 1))));
+      const liveGold = Math.min(999999999, Math.max(0, Math.trunc(Number(body.gold || 0))));
+      const liveDiamonds = Math.min(99999999, Math.max(0, Math.trunc(Number(body.diamonds || 0))));
+      acc.live_state = {
+        character_name: String(body.character_name || "").replace(/[\x00-\x1f\x7f<>]/g, "").slice(0, 24),
+        hero_class: ALLOWED_HERO_CLASSES.has(String(body.hero_class || "").toLowerCase()) ? String(body.hero_class).toLowerCase() : "muaythai",
+        level: liveLevel,
+        gold: liveGold,
+        diamonds: liveDiamonds,
+        zone: String(body.zone || "village").slice(0, 40),
+        x: Number.isFinite(Number(body.x)) ? Number(body.x) : 0,
+        z: Number.isFinite(Number(body.z)) ? Number(body.z) : 0,
+      };
+      writeAccountsDb(db);
+
+      const lastBcId = String(body.last_broadcast_id || "").trim();
+      let newBroadcasts = st.broadcasts;
+      if (lastBcId) {
+        const idx = st.broadcasts.findIndex((b) => b.id === lastBcId);
+        newBroadcasts = idx >= 0 ? st.broadcasts.slice(idx + 1) : st.broadcasts.slice(-3);
+      } else {
+        newBroadcasts = st.broadcasts.slice(-1);
+      }
+
+      const pendingMail = (Array.isArray(acc.mailbox) ? acc.mailbox : []).filter((m) => !m.claimed);
+      const pendingCommands = Array.isArray(acc.pending_commands) ? acc.pending_commands : [];
       jsonResponse(req, res, 200, {
         ok: true,
-        token: result.token,
-        account: result.account,
-        characters: result.characters,
+        role: acc.role || "player",
+        muted_until: Number(acc.mute_until || 0),
+        maintenance: false,
+        motd: st.motd,
+        rates: { exp_rate: st.exp_rate, drop_rate: st.drop_rate, event_name: st.event_name },
+        broadcasts: newBroadcasts,
+        pending_mail: pendingMail,
+        pending_commands: pendingCommands,
       }, { "Cache-Control": "no-store" });
     } catch (err) {
       jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
@@ -1241,27 +1198,139 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (urlPath === "/api/player/mail/claim" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" }); return; }
+    try {
+      const body = await readJsonBody(req);
+      const mailId = String(body.mail_id || "").trim();
+      const mailbox = Array.isArray(bearer.acc.mailbox) ? bearer.acc.mailbox : [];
+      const found = mailbox.find((m) => m.id === mailId && !m.claimed);
+      if (!found) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบจดหมายหรือรับไปแล้ว" }, { "Cache-Control": "no-store" }); return; }
+      found.claimed = true;
+      found.claimed_at = new Date().toISOString();
+      writeAccountsDb(db);
+      jsonResponse(req, res, 200, { ok: true, mail: found }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/player/command/ack" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" }); return; }
+    try {
+      const body = await readJsonBody(req);
+      const cmdId = String(body.command_id || "").trim();
+      bearer.acc.pending_commands = (Array.isArray(bearer.acc.pending_commands) ? bearer.acc.pending_commands : []).filter((c) => c.id !== cmdId);
+      writeAccountsDb(db);
+      jsonResponse(req, res, 200, { ok: true }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/player/chat" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" }); return; }
+    if (Number(bearer.acc.mute_until || 0) > Date.now()) {
+      jsonResponse(req, res, 403, { ok: false, error: "บัญชีของคุณถูก GM ปิดแชทชั่วคราว" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const txt = String(body.message || "").replace(/[\x00-\x1f\x7f<>]/g, "").trim().slice(0, 160);
+      if (!txt) { jsonResponse(req, res, 400, { ok: false, error: "ข้อความว่าง" }); return; }
+      const st = readServerState();
+      st.chat_log.unshift({
+        id: crypto.randomBytes(6).toString("hex"),
+        channel: String(body.channel || "world").slice(0, 16),
+        sender: String((bearer.acc.live_state && bearer.acc.live_state.character_name) || bearer.acc.username),
+        message: txt,
+        created_at: new Date().toISOString(),
+      });
+      st.chat_log = st.chat_log.slice(0, 100);
+      writeServerState(st);
+      jsonResponse(req, res, 200, { ok: true }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/redeem" && req.method === "POST") {
+    const rl = checkRateLimit(`redeem:${clientIp}`, 10, 15 * 60_000);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "redeem"); return; }
+    const db = readAccountsDb();
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบบัญชีออนไลน์ก่อนใช้โค้ด" }, { "Cache-Control": "no-store" }); return; }
+    try {
+      const body = await readJsonBody(req);
+      const code = String(body.code || "").trim().toUpperCase();
+      if (!GIFT_CODE_RE.test(code)) {
+        jsonResponse(req, res, 400, { ok: false, error: "รูปแบบโค้ดไม่ถูกต้อง" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      const st = readServerState();
+      const gift = st.gift_codes[code];
+      if (!gift || !gift.active) {
+        jsonResponse(req, res, 404, { ok: false, error: "ไม่พบโค้ดนี้หรือโค้ดถูกปิดใช้งานแล้ว" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      if (Number(gift.used_count || 0) >= Number(gift.max_uses || 1)) {
+        jsonResponse(req, res, 409, { ok: false, error: "โค้ดนี้ถูกใช้งานครบจำนวนแล้ว" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      const redeemed = Array.isArray(gift.redeemed_by) ? gift.redeemed_by : [];
+      if (redeemed.includes(bearer.key)) {
+        jsonResponse(req, res, 409, { ok: false, error: "บัญชีนี้ใช้โค้ดนี้ไปแล้ว" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      gift.used_count = Number(gift.used_count || 0) + 1;
+      gift.redeemed_by = [...redeemed, bearer.key];
+      writeServerState(st);
+
+      const mail = {
+        id: crypto.randomBytes(8).toString("hex"),
+        title: `โค้ดของขวัญ ${code}`,
+        message: `แลกรับรางวัลจากโค้ด ${code} สำเร็จ!`,
+        gold: Number(gift.gold || 0),
+        diamonds: Number(gift.diamonds || 0),
+        exp: 0,
+        vip_days: Number(gift.vip_days || 0),
+        items: gift.item_id ? [{ item_id: gift.item_id, qty: Number(gift.item_qty || 1) }] : [],
+        created_at: new Date().toISOString(),
+        claimed: false,
+      };
+      if (!Array.isArray(bearer.acc.mailbox)) bearer.acc.mailbox = [];
+      bearer.acc.mailbox.push(mail);
+      writeAccountsDb(db);
+      jsonResponse(req, res, 200, { ok: true, mail, message: `ใช้โค้ด ${code} สำเร็จ! กำลังส่งรางวัลเข้าตัวละคร` }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  // ADMIN AUTH & GM COMMAND CENTER
   if (urlPath === "/admin" && req.method === "GET") {
-    if (!ADMIN_KEY) {
-      htmlResponse(res, 503, renderAdminLoginHtml("เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า ADMIN_KEY ใน Render Environment Variables"));
-      return;
-    }
+    if (!ADMIN_KEY) { htmlResponse(res, 503, renderAdminLoginHtml("เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า ADMIN_KEY ใน Render")); return; }
     const adminSession = verifyAdminSession(req);
-    if (!adminSession) {
-      htmlResponse(res, 200, renderAdminLoginHtml());
-      return;
-    }
-    htmlResponse(res, 200, renderAdminHtml(adminSession.csrf, readAccountsDb()));
+    if (!adminSession) { htmlResponse(res, 200, renderAdminLoginHtml()); return; }
+    htmlResponse(res, 200, renderAdminDashboardHtml(adminSession.csrf, buildAdminSnapshot()));
     return;
   }
 
   if (urlPath === "/admin/login" && req.method === "POST") {
-    if (!ADMIN_KEY) {
-      htmlResponse(res, 503, renderAdminLoginHtml("เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า ADMIN_KEY ใน Render Environment Variables"));
-      return;
-    }
+    if (!ADMIN_KEY) { htmlResponse(res, 503, renderAdminLoginHtml("เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า ADMIN_KEY ใน Render")); return; }
     const rl = checkRateLimit(`admin_login:${clientIp}`, 10, 15 * 60_000);
     if (!rl.allowed) {
+      recordSecurityAlert("admin_bruteforce", clientIp, "Admin login rate limit exceeded");
       htmlResponse(res, 429, renderAdminLoginHtml(`ลองเข้าสู่ระบบผิดเกินกำหนด กรุณารอ ${rl.retryAfterSec} วินาที`));
       return;
     }
@@ -1269,6 +1338,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readFormOrJsonBody(req);
       const keyInput = String(body.key || "").trim();
       if (!safeEqualSecret(keyInput, ADMIN_KEY)) {
+        recordSecurityAlert("admin_bad_password", clientIp, "Failed admin login attempt");
         htmlResponse(res, 401, renderAdminLoginHtml("รหัสผ่านแอดมินไม่ถูกต้อง"));
         return;
       }
@@ -1282,12 +1352,8 @@ const server = http.createServer(async (req, res) => {
         `Max-Age=${Math.floor(ADMIN_SESSION_TTL_MS / 1000)}`,
         ...(isHttps ? ["Secure"] : []),
       ].join("; ");
-      res.writeHead(303, {
-        Location: "/admin",
-        "Set-Cookie": cookieFlags,
-        "Cache-Control": "no-store",
-        ...securityHeaders(false),
-      });
+      recordGmAudit("admin_login", "SYSTEM", `IP ${clientIp}`);
+      res.writeHead(303, { Location: "/admin", "Set-Cookie": cookieFlags, "Cache-Control": "no-store", ...securityHeaders(false) });
       res.end();
     } catch (err) {
       htmlResponse(res, 400, renderAdminLoginHtml(err.message));
@@ -1297,35 +1363,53 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/admin/logout" && req.method === "POST") {
     const isHttps = resolveRequestOrigin(req).startsWith("https://");
-    const clearFlags = [
-      `${ADMIN_COOKIE_NAME}=`,
-      "HttpOnly",
-      "SameSite=Strict",
-      "Path=/",
-      "Max-Age=0",
-      ...(isHttps ? ["Secure"] : []),
-    ].join("; ");
-    res.writeHead(303, {
-      Location: "/admin",
-      "Set-Cookie": clearFlags,
-      "Cache-Control": "no-store",
-      ...securityHeaders(false),
-    });
+    const clearFlags = [`${ADMIN_COOKIE_NAME}=`, "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=0", ...(isHttps ? ["Secure"] : [])].join("; ");
+    res.writeHead(303, { Location: "/admin", "Set-Cookie": clearFlags, "Cache-Control": "no-store", ...securityHeaders(false) });
     res.end();
     return;
   }
 
-  if (urlPath === "/api/admin/action" && req.method === "POST") {
-    const rl = checkRateLimit(`admin_action:${clientIp}`, 10, 15 * 60_000);
-    if (!rl.allowed) {
-      sendRateLimited(req, res, rl.retryAfterSec, true);
-      return;
-    }
+  if (urlPath === "/api/admin/snapshot" && req.method === "GET") {
     const adminSession = verifyAdminSession(req);
-    if (!adminSession) {
-      jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบแอดมินใหม่อีกครั้ง" }, {}, true);
-      return;
+    if (!adminSession) { jsonResponse(req, res, 401, { ok: false, error: "Unauthorized" }, {}, true); return; }
+    jsonResponse(req, res, 200, { ok: true, ...buildAdminSnapshot() }, { "Cache-Control": "no-store" }, true);
+    return;
+  }
+
+  if (urlPath === "/api/admin/backup" && req.method === "GET") {
+    const adminSession = verifyAdminSession(req);
+    if (!adminSession) { jsonResponse(req, res, 401, { ok: false, error: "Unauthorized" }, {}, true); return; }
+    const db = readAccountsDb();
+    const safeAccounts = Object.create(null);
+    for (const [k, acc] of Object.entries(db.accounts || {})) {
+      const clone = { ...acc };
+      delete clone.password_hash;
+      safeAccounts[k] = clone;
     }
+    const bundle = JSON.stringify({
+      exportedAt: new Date().toISOString(),
+      note: "password_hash fields redacted from export",
+      serverState: readServerState(),
+      accounts: safeAccounts,
+      audit: readGmAudit().entries,
+    }, null, 2);
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": `attachment; filename="tlo-backup-${stamp}.json"`,
+      "Content-Length": Buffer.byteLength(bundle),
+      "Cache-Control": "no-store",
+      ...securityHeaders(false),
+    });
+    res.end(bundle);
+    return;
+  }
+
+  if (urlPath === "/api/admin/action" && req.method === "POST") {
+    const rl = checkRateLimit(`admin_action:${clientIp}`, 120, 15 * 60_000);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "admin-action", true); return; }
+    const adminSession = verifyAdminSession(req);
+    if (!adminSession) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบแอดมินใหม่อีกครั้ง" }, {}, true); return; }
     const csrfHeader = String(req.headers["x-admin-csrf"] || "").trim();
     if (!safeEqualSecret(csrfHeader, adminSession.csrf) || !isSameOriginAdminRequest(req)) {
       jsonResponse(req, res, 403, { ok: false, error: "การยืนยันความปลอดภัย (CSRF/Origin) ไม่ผ่าน" }, {}, true);
@@ -1333,40 +1417,256 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const body = await readJsonBody(req);
-      const dbKeyInput = String(body.account_key || "").trim().toLowerCase();
-      const uname = String(body.username || "").trim().toLowerCase();
       const action = String(body.action || "").trim();
       const db = readAccountsDb();
-      let resolvedKey = db.accounts[dbKeyInput] ? dbKeyInput : (db.accounts[uname] ? uname : "");
-      if (!resolvedKey && uname) {
-        const found = Object.entries(db.accounts).find(([, a]) => String(a && a.username || "").toLowerCase() === uname);
-        if (found) resolvedKey = found[0];
-      }
-      const acc = resolvedKey ? db.accounts[resolvedKey] : null;
-      if (!acc) {
-        jsonResponse(req, res, 404, { ok: false, error: "ไม่พบผู้ใช้" }, {}, true);
+      const st = readServerState();
+
+      const findAccount = () => {
+        const dbKeyInput = String(body.account_key || "").trim().toLowerCase();
+        const uname = String(body.username || "").trim().toLowerCase();
+        let resolvedKey = db.accounts[dbKeyInput] ? dbKeyInput : (db.accounts[uname] ? uname : "");
+        if (!resolvedKey && uname) {
+          const found = Object.entries(db.accounts).find(([, a]) => String(a && a.username || "").toLowerCase() === uname);
+          if (found) resolvedKey = found[0];
+        }
+        return { resolvedKey, acc: resolvedKey ? db.accounts[resolvedKey] : null };
+      };
+
+      // Server-wide actions
+      if (action === "broadcast") {
+        const msg = String(body.message || "").trim().slice(0, 220);
+        const level = ["gold", "event", "urgent"].includes(String(body.level)) ? String(body.level) : "gold";
+        if (!msg) { jsonResponse(req, res, 400, { ok: false, error: "กรุณากรอกข้อความประกาศ" }, {}, true); return; }
+        st.broadcasts.push({ id: crypto.randomBytes(6).toString("hex"), level, message: msg, created_at: new Date().toISOString() });
+        st.broadcasts = st.broadcasts.slice(-20);
+        writeServerState(st);
+        recordGmAudit("broadcast", "ALL", `[${level}] ${msg}`);
+        jsonResponse(req, res, 200, { ok: true, message: "ส่งประกาศเข้าเซิร์ฟเวอร์เรียบร้อยแล้ว!" }, {}, true);
         return;
       }
-      if (action === "approve") {
+
+      if (action === "clear_broadcasts") {
+        st.broadcasts = [];
+        writeServerState(st);
+        recordGmAudit("clear_broadcasts", "ALL", "Cleared broadcast history");
+        jsonResponse(req, res, 200, { ok: true, message: "ล้างประวัติประกาศแล้ว" }, {}, true);
+        return;
+      }
+
+      if (action === "update_server_settings") {
+        if (body.maintenance !== undefined) st.maintenance = Boolean(body.maintenance);
+        if (body.maintenance_message !== undefined) st.maintenance_message = String(body.maintenance_message).slice(0, 200);
+        if (body.require_approval !== undefined) st.require_approval = Boolean(body.require_approval);
+        if (body.motd !== undefined) st.motd = String(body.motd).slice(0, 200);
+        if (body.event_name !== undefined) st.event_name = String(body.event_name).slice(0, 80);
+        if (body.exp_rate !== undefined && Number.isFinite(Number(body.exp_rate))) st.exp_rate = Math.min(10, Math.max(0.5, Number(body.exp_rate)));
+        if (body.drop_rate !== undefined && Number.isFinite(Number(body.drop_rate))) st.drop_rate = Math.min(10, Math.max(0.5, Number(body.drop_rate)));
+        writeServerState(st);
+        recordGmAudit("update_server_settings", "SERVER", `maint=${st.maintenance} exp=${st.exp_rate} drop=${st.drop_rate} approval=${st.require_approval}`);
+        jsonResponse(req, res, 200, { ok: true, message: "บันทึกการตั้งค่าเซิร์ฟเวอร์เรียบร้อย!" }, {}, true);
+        return;
+      }
+
+      if (action === "send_mail") {
+        const target = String(body.target || "").trim();
+        const title = String(body.title || "ของขวัญจาก GM").trim().slice(0, 60);
+        const message = String(body.message || "").trim().slice(0, 200);
+        const gold = Math.min(100000000, Math.max(0, Math.trunc(Number(body.gold || 0))));
+        const diamonds = Math.min(1000000, Math.max(0, Math.trunc(Number(body.diamonds || 0))));
+        const exp = Math.min(10000000, Math.max(0, Math.trunc(Number(body.exp || 0))));
+        const vip_days = Math.min(365, Math.max(0, Math.trunc(Number(body.vip_days || 0))));
+        const item_id = String(body.item_id || "").trim();
+        const item_qty = Math.min(99, Math.max(1, Math.trunc(Number(body.item_qty || 1))));
+        if (item_id && !VALID_ITEM_IDS.has(item_id)) {
+          jsonResponse(req, res, 400, { ok: false, error: "รหัสไอเทมไม่อยู่ในแคตตาล็อก" }, {}, true);
+          return;
+        }
+        const items = item_id ? [{ item_id, qty: item_qty }] : [];
+        let recipients = [];
+        if (target === "__ALL__") {
+          recipients = Object.values(db.accounts);
+        } else {
+          const acc = db.accounts[target.toLowerCase()];
+          if (!acc) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบบัญชีผู้รับ" }, {}, true); return; }
+          recipients = [acc];
+        }
+        for (const rAcc of recipients) {
+          if (!Array.isArray(rAcc.mailbox)) rAcc.mailbox = [];
+          rAcc.mailbox.push({
+            id: crypto.randomBytes(8).toString("hex"),
+            title,
+            message,
+            gold,
+            diamonds,
+            exp,
+            vip_days,
+            items,
+            created_at: new Date().toISOString(),
+            claimed: false,
+          });
+        }
+        writeAccountsDb(db);
+        recordGmAudit("send_mail", target, `${title} (gold=${gold}, diamonds=${diamonds}, exp=${exp}, vip=${vip_days}, item=${item_id}x${item_qty})`);
+        jsonResponse(req, res, 200, { ok: true, message: `ส่งจดหมาย GM ถึง ${recipients.length} บัญชีสำเร็จ!` }, {}, true);
+        return;
+      }
+
+      if (action === "create_gift_code") {
+        const code = String(body.code || "").trim().toUpperCase();
+        if (!GIFT_CODE_RE.test(code)) { jsonResponse(req, res, 400, { ok: false, error: "โค้ดต้องเป็น A-Z, 0-9 หรือ _ ยาว 3–24 ตัว" }, {}, true); return; }
+        const item_id = String(body.item_id || "").trim();
+        if (item_id && !VALID_ITEM_IDS.has(item_id)) { jsonResponse(req, res, 400, { ok: false, error: "ไอเทมไม่ถูกต้อง" }, {}, true); return; }
+        st.gift_codes[code] = {
+          code,
+          max_uses: Math.min(100000, Math.max(1, Math.trunc(Number(body.max_uses || 100)))),
+          used_count: 0,
+          redeemed_by: [],
+          gold: Math.min(10000000, Math.max(0, Math.trunc(Number(body.gold || 0)))),
+          diamonds: Math.min(100000, Math.max(0, Math.trunc(Number(body.diamonds || 0)))),
+          vip_days: Math.min(365, Math.max(0, Math.trunc(Number(body.vip_days || 0)))),
+          item_id,
+          item_qty: Math.min(99, Math.max(1, Math.trunc(Number(body.item_qty || 1)))),
+          active: true,
+          created_at: new Date().toISOString(),
+        };
+        writeServerState(st);
+        recordGmAudit("create_gift_code", code, `max=${st.gift_codes[code].max_uses}`);
+        jsonResponse(req, res, 200, { ok: true, message: `สร้างโค้ด ${code} สำเร็จ!` }, {}, true);
+        return;
+      }
+
+      if (action === "toggle_gift_code") {
+        const code = String(body.code || "").trim().toUpperCase();
+        if (!st.gift_codes[code]) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบโค้ด" }, {}, true); return; }
+        st.gift_codes[code].active = !st.gift_codes[code].active;
+        writeServerState(st);
+        recordGmAudit("toggle_gift_code", code, `active=${st.gift_codes[code].active}`);
+        jsonResponse(req, res, 200, { ok: true, message: `อัปเดตสถานะโค้ด ${code} แล้ว` }, {}, true);
+        return;
+      }
+
+      if (action === "delete_gift_code") {
+        const code = String(body.code || "").trim().toUpperCase();
+        delete st.gift_codes[code];
+        writeServerState(st);
+        recordGmAudit("delete_gift_code", code, "Deleted");
+        jsonResponse(req, res, 200, { ok: true, message: `ลบโค้ด ${code} แล้ว` }, {}, true);
+        return;
+      }
+
+      if (action === "send_gm_chat") {
+        const message = String(body.message || "").trim().slice(0, 180);
+        if (!message) { jsonResponse(req, res, 400, { ok: false, error: "ข้อความว่าง" }, {}, true); return; }
+        st.chat_log.unshift({ id: crypto.randomBytes(6).toString("hex"), channel: "gm", sender: "[GM]", message, created_at: new Date().toISOString() });
+        st.chat_log = st.chat_log.slice(0, 100);
+        writeServerState(st);
+        for (const acc of Object.values(db.accounts)) {
+          if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
+          acc.pending_commands.push({ id: crypto.randomBytes(6).toString("hex"), type: "gm_chat", payload: { message }, created_at: new Date().toISOString() });
+          acc.pending_commands = acc.pending_commands.slice(-20);
+        }
+        writeAccountsDb(db);
+        recordGmAudit("send_gm_chat", "ALL", message);
+        jsonResponse(req, res, 200, { ok: true, message: "ส่งข้อความ [GM] เข้าแชทโลกแล้ว!" }, {}, true);
+        return;
+      }
+
+      if (action === "block_ip") {
+        const ip = String(body.ip || "").trim().slice(0, 64);
+        if (!ip || ip === clientIp) { jsonResponse(req, res, 400, { ok: false, error: "IP ไม่ถูกต้องหรือไม่สามารถบล็อก IP ตัวเองได้" }, {}, true); return; }
+        if (!st.ip_blacklist.includes(ip)) st.ip_blacklist.push(ip);
+        writeServerState(st);
+        recordGmAudit("block_ip", ip, "Added to IP blacklist");
+        jsonResponse(req, res, 200, { ok: true, message: `บล็อก IP ${ip} เรียบร้อย` }, {}, true);
+        return;
+      }
+
+      if (action === "unblock_ip") {
+        const ip = String(body.ip || "").trim();
+        st.ip_blacklist = st.ip_blacklist.filter((x) => x !== ip);
+        writeServerState(st);
+        recordGmAudit("unblock_ip", ip, "Removed from IP blacklist");
+        jsonResponse(req, res, 200, { ok: true, message: `ปลดบล็อก IP ${ip} แล้ว` }, {}, true);
+        return;
+      }
+
+      // Per-account GM actions
+      const { resolvedKey, acc } = findAccount();
+      if (!acc) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบผู้ใช้" }, {}, true); return; }
+
+      if (action === "approve" || action === "unban") {
         acc.status = "active";
+        acc.ban_reason = "";
+        acc.ban_until = 0;
+        recordGmAudit(action, acc.username, "Account activated");
       } else if (action === "ban") {
+        const reason = String(body.reason || "ละเมิดกฎเซิร์ฟเวอร์").trim().slice(0, 120);
+        const hrs = Math.max(0, Number(body.duration_hours || 0));
         acc.status = "banned";
+        acc.ban_reason = reason;
+        acc.ban_until = hrs > 0 ? Date.now() + hrs * 3600_000 : 0;
         acc.token_version = Number(acc.token_version || 1) + 1;
+        recordGmAudit("ban", acc.username, `${reason} (${hrs > 0 ? hrs + "h" : "ถาวร"})`);
+      } else if (action === "mute") {
+        const mins = Math.max(1, Math.trunc(Number(body.duration_minutes || 30)));
+        acc.mute_until = Date.now() + mins * 60_000;
+        recordGmAudit("mute", acc.username, `${mins} minutes`);
+      } else if (action === "unmute") {
+        acc.mute_until = 0;
+        recordGmAudit("unmute", acc.username, "Chat unmuted");
+      } else if (action === "set_role") {
+        acc.role = body.role === "gm" ? "gm" : "player";
+        recordGmAudit("set_role", acc.username, `role=${acc.role}`);
       } else if (action === "revoke_sessions") {
         acc.token_version = Number(acc.token_version || 1) + 1;
+        recordGmAudit("revoke_sessions", acc.username, "Session kicked");
+      } else if (action === "reset_password") {
+        const npw = String(body.new_password || "");
+        if (npw.length < 4 || npw.length > 64) { jsonResponse(req, res, 400, { ok: false, error: "รหัสผ่านใหม่ต้องยาว 4–64 ตัวอักษร" }, {}, true); return; }
+        acc.password_hash = hashPassword(npw);
+        acc.token_version = Number(acc.token_version || 1) + 1;
+        recordGmAudit("reset_password", acc.username, "Password reset by GM");
+      } else if (action === "edit_character") {
+        const slotIdx = Number(body.slot_index);
+        if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 2) { jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง" }, {}, true); return; }
+        const chars = Array.isArray(acc.characters) ? acc.characters : [];
+        const slot = chars.find((c) => Number(c.slot_index) === slotIdx);
+        if (!slot) { jsonResponse(req, res, 404, { ok: false, error: "ไม่พบตัวละครในช่องนี้" }, {}, true); return; }
+        const newName = String(body.display_name || slot.display_name).replace(/[\x00-\x1f\x7f<>]/g, "").trim().slice(0, 20);
+        const newCls = ALLOWED_HERO_CLASSES.has(String(body.hero_class || "").toLowerCase()) ? String(body.hero_class).toLowerCase() : slot.hero_class;
+        const newLevel = Math.min(60, Math.max(1, Math.trunc(Number(body.level || slot.level || 1))));
+        const newGold = Math.min(999999999, Math.max(0, Math.trunc(Number(body.gold ?? slot.gold ?? 500))));
+        const newDiamonds = Math.min(99999999, Math.max(0, Math.trunc(Number(body.diamonds ?? 0))));
+        if (newName.length >= 2) slot.display_name = newName;
+        slot.hero_class = newCls;
+        slot.level = newLevel;
+        slot.gold = newGold;
+        slot.updated_at = new Date().toISOString();
+        if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
+        acc.pending_commands.push({
+          id: crypto.randomBytes(6).toString("hex"),
+          type: "apply_gm_edit",
+          payload: { slot_index: slotIdx, display_name: slot.display_name, hero_class: newCls, level: newLevel, gold: newGold, diamonds: newDiamonds },
+          created_at: new Date().toISOString(),
+        });
+        recordGmAudit("edit_character", `${acc.username}#slot${slotIdx}`, `name=${slot.display_name} lv=${newLevel} gold=${newGold} dia=${newDiamonds}`);
+      } else if (action === "teleport_player") {
+        const z = ZONE_MAP.get(String(body.zone_id || ""));
+        if (!z) { jsonResponse(req, res, 400, { ok: false, error: "ไม่พบจุดวาร์ป" }, {}, true); return; }
+        if (!Array.isArray(acc.pending_commands)) acc.pending_commands = [];
+        acc.pending_commands.push({
+          id: crypto.randomBytes(6).toString("hex"),
+          type: "teleport",
+          payload: { zone_id: z.id, zone_name: z.name, x: z.x, y: z.y, z: z.z },
+          created_at: new Date().toISOString(),
+        });
+        recordGmAudit("teleport_player", acc.username, `${z.name} (${z.x}, ${z.z})`);
       } else if (action === "delete") {
         delete db.accounts[resolvedKey];
         writeAccountsDb(db);
+        recordGmAudit("delete_account", acc.username, "Account permanently deleted");
         jsonResponse(req, res, 200, { ok: true, message: `ลบบัญชี ${acc.username} สำเร็จ` }, {}, true);
         return;
-      } else if (action === "reset_password") {
-        const npw = String(body.new_password || "");
-        if (npw.length < 4 || npw.length > 64) {
-          jsonResponse(req, res, 400, { ok: false, error: "รหัสผ่านใหม่ต้องยาว 4–64 ตัวอักษร" }, {}, true);
-          return;
-        }
-        acc.password_hash = hashPassword(npw);
-        acc.token_version = Number(acc.token_version || 1) + 1;
       } else {
         jsonResponse(req, res, 400, { ok: false, error: "คำสั่งไม่ถูกต้อง" }, {}, true);
         return;
@@ -1379,25 +1679,21 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // CHARACTER CLOUD SLOTS
   if (urlPath === "/api/characters" && req.method === "GET") {
     const db = readAccountsDb();
-    const acc = getBearerAccount(req, db);
-    if (!acc) {
-      jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" });
-      return;
-    }
-    jsonResponse(req, res, 200, { ok: true, characters: Array.isArray(acc.characters) ? acc.characters : [] }, { "Cache-Control": "no-store" });
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
+    jsonResponse(req, res, 200, { ok: true, characters: Array.isArray(bearer.acc.characters) ? bearer.acc.characters : [] }, { "Cache-Control": "no-store" });
     return;
   }
 
   if (urlPath === "/api/characters" && req.method === "POST") {
     try {
       const db = readAccountsDb();
-      const acc = getBearerAccount(req, db);
-      if (!acc) {
-        jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" });
-        return;
-      }
+      const bearer = getBearerAccount(req, db);
+      if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
+      const { acc } = bearer;
       const body = await readJsonBody(req);
       const slotIdx = Number(body.slot_index);
       const displayName = String(body.display_name || "").replace(/[\x00-\x1f\x7f]/g, "").trim();
@@ -1412,15 +1708,15 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (!ALLOWED_HERO_CLASSES.has(heroClass)) {
+        recordSecurityAlert("char_tamper", clientIp, `Invalid hero_class=${heroClass} by ${acc.username}`);
         jsonResponse(req, res, 400, { ok: false, error: "อาชีพตัวละครไม่ถูกต้อง" });
         return;
       }
       const serverId = ALLOWED_SERVER_IDS.has(serverIdRaw) ? serverIdRaw : "suwannaphum";
       const parsedLevel = Number(body.level);
-      const level = Number.isFinite(parsedLevel) ? Math.min(99, Math.max(1, Math.trunc(parsedLevel))) : 1;
+      const level = Number.isFinite(parsedLevel) ? Math.min(60, Math.max(1, Math.trunc(parsedLevel))) : 1;
       const parsedGold = Number(body.gold);
       const gold = Number.isFinite(parsedGold) ? Math.min(999999999, Math.max(0, Math.trunc(parsedGold))) : 500;
-
       if (!Array.isArray(acc.characters)) acc.characters = [];
       const existingSlot = acc.characters.find((c) => Number(c.slot_index) === slotIdx);
       const rawCharId = String(body.character_id || "").trim();
@@ -1428,16 +1724,7 @@ const server = http.createServer(async (req, res) => {
         ? String(existingSlot.character_id)
         : (CHAR_ID_RE.test(rawCharId) ? rawCharId : crypto.randomBytes(16).toString("hex"));
 
-      const entry = {
-        slot_index: slotIdx,
-        character_id: charId,
-        display_name: displayName,
-        hero_class: heroClass,
-        server_id: serverId,
-        level,
-        gold,
-        updated_at: new Date().toISOString(),
-      };
+      const entry = { slot_index: slotIdx, character_id: charId, display_name: displayName, hero_class: heroClass, server_id: serverId, level, gold, updated_at: new Date().toISOString() };
       acc.characters = acc.characters.filter((c) => Number(c.slot_index) !== slotIdx);
       acc.characters.push(entry);
       acc.characters.sort((a, b) => Number(a.slot_index) - Number(b.slot_index));
@@ -1451,30 +1738,22 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath.startsWith("/api/characters/") && req.method === "DELETE") {
     const db = readAccountsDb();
-    const acc = getBearerAccount(req, db);
-    if (!acc) {
-      jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" });
-      return;
-    }
+    const bearer = getBearerAccount(req, db);
+    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
     const slotIdx = Number(urlPath.slice("/api/characters/".length));
     if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 2) {
       jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง" });
       return;
     }
-    acc.characters = (Array.isArray(acc.characters) ? acc.characters : []).filter(
-      (c) => Number(c.slot_index) !== slotIdx
-    );
+    bearer.acc.characters = (Array.isArray(bearer.acc.characters) ? bearer.acc.characters : []).filter((c) => Number(c.slot_index) !== slotIdx);
     writeAccountsDb(db);
-    jsonResponse(req, res, 200, { ok: true, characters: acc.characters }, { "Cache-Control": "no-store" });
+    jsonResponse(req, res, 200, { ok: true, characters: bearer.acc.characters }, { "Cache-Control": "no-store" });
     return;
   }
 
   const filePath = safeResolveStatic(req.url);
   if (!filePath) {
-    if (urlPath === "/" || urlPath === "/index.html") {
-      htmlResponse(res, 200, renderStatusHtml(req));
-      return;
-    }
+    if (urlPath === "/" || urlPath === "/index.html") { htmlResponse(res, 200, renderStatusHtml(req)); return; }
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", ...securityHeaders(false) });
     res.end("404 Not Found");
     return;
@@ -1482,18 +1761,14 @@ const server = http.createServer(async (req, res) => {
 
   const ext = path.extname(filePath).toLowerCase();
   const stat = fs.statSync(filePath);
-  const headers = {
+  res.writeHead(200, {
     "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
     "Content-Length": stat.size,
     ...securityHeaders(false),
     ...getCorsHeaders(req, false),
     "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
-  };
-  res.writeHead(200, headers);
-  if (req.method === "HEAD") {
-    res.end();
-    return;
-  }
+  });
+  if (req.method === "HEAD") { res.end(); return; }
   fs.createReadStream(filePath).pipe(res);
 });
 
@@ -1502,48 +1777,30 @@ server.on("upgrade", (req, socket, head) => {
   activeSockets += 1;
   let decremented = false;
   const cleanup = () => {
-    if (!decremented) {
-      decremented = true;
-      activeSockets = Math.max(0, activeSockets - 1);
-    }
+    if (!decremented) { decremented = true; activeSockets = Math.max(0, activeSockets - 1); }
     if (!socket.destroyed) socket.destroy();
     if (!upstream.destroyed) upstream.destroy();
   };
-
   upstream.on("connect", () => {
     let rawHeaders = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
-    for (let i = 0; i < req.rawHeaders.length; i += 2) {
-      rawHeaders += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
-    }
+    for (let i = 0; i < req.rawHeaders.length; i += 2) rawHeaders += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
     rawHeaders += "\r\n";
     upstream.write(rawHeaders);
     if (head && head.length > 0) upstream.write(head);
     upstream.pipe(socket);
     socket.pipe(upstream);
   });
-
-  upstream.on("error", (err) => {
-    console.error(`[gateway] WS upstream error (${crypto.randomUUID().slice(0, 8)}): ${err.message}`);
-    cleanup();
-  });
+  upstream.on("error", () => cleanup());
   socket.on("error", cleanup);
   upstream.on("close", cleanup);
   socket.on("close", cleanup);
 });
 
-process.on("SIGINT", () => {
-  if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM");
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM");
-  process.exit(0);
-});
+process.on("SIGINT", () => { if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
+process.on("SIGTERM", () => { if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
 
 startGodotServer();
 server.listen(PORT, HOST, () => {
-  console.log(`[gateway] Thai Legends Online listening on http://${HOST}:${PORT}`);
-  console.log(`[gateway] Serving Web build from: ${WEB_DIR}`);
-  console.log(`[gateway] Persistent Account DB: ${ACCOUNTS_PATH}`);
-  console.log(`[gateway] WebSocket endpoint: ws://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}/ws`);
+  console.log(`[gateway] Thai Legends Online GM & Auth Gateway listening on http://${HOST}:${PORT}`);
+  console.log(`[gateway] Persistent Data Dir: ${DATA_DIR}`);
 });
