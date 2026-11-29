@@ -40,6 +40,7 @@ const VALID_ITEM_IDS = new Set(GM_ITEM_CATALOG.map((it) => it.id));
 const ZONE_MAP = new Map(GM_TELEPORT_ZONES.map((z) => [z.id, z]));
 const ALLOWED_EXACT_ORIGINS = new Set([
   "https://armmer1141-thai-legends-online.static.hf.space",
+  "https://armmer1141-thai-legends-threejs.static.hf.space",
   "https://thai-legends-online-server.onrender.com",
   "https://huggingface.co",
 ]);
