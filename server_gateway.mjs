@@ -5,6 +5,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { renderAdminDashboardHtml, GM_ITEM_CATALOG, GM_TELEPORT_ZONES } from "./admin_panel.mjs";
+import { handleRealmUpgrade } from "./realm_ws.mjs";
+import { createRealmSim } from "./realm_sim.mjs";
 
 const PORT = Number(process.env.PORT || 10000);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -1889,7 +1891,22 @@ const server = http.createServer(async (req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
+const realmSim = createRealmSim({ verifyToken, readAccountsDb });
+
 server.on("upgrade", (req, socket, head) => {
+  const reqUrl = String(req.url || "/");
+  if (reqUrl.startsWith("/ws/realm")) {
+    const origin = String(req.headers.origin || "");
+    const isLocalOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+    if (origin && !ALLOWED_EXACT_ORIGINS.has(origin) && !isLocalOrigin) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    handleRealmUpgrade(req, socket, head, realmSim);
+    return;
+  }
+
   const upstream = net.connect(GODOT_WS_PORT, "127.0.0.1");
   activeSockets += 1;
   let decremented = false;
@@ -1913,8 +1930,8 @@ server.on("upgrade", (req, socket, head) => {
   socket.on("close", cleanup);
 });
 
-process.on("SIGINT", () => { if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
-process.on("SIGTERM", () => { if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
+process.on("SIGINT", () => { realmSim.stop(); if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
+process.on("SIGTERM", () => { realmSim.stop(); if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
 
 startGodotServer();
 server.listen(PORT, HOST, () => {
