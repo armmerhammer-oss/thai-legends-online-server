@@ -77,7 +77,7 @@ test("Realm WS supports hello/welcome, room overflow at 30, guest chat block, sp
   c1.send({ type: "hello", name: "ผู้กล้า1", classId: "muaythai" });
   const w1 = await c1.nextMsg((m) => m.type === "welcome");
   assert.equal(w1.room, "บ้านศิลา");
-  assert.equal(w1.monsters.length, 9);
+  assert.equal(w1.monsters.length, 10);
 
   // 2. Guest chat rejected
   c1.send({ type: "chat", text: "สวัสดี" });
@@ -137,6 +137,21 @@ test("Realm WS supports hello/welcome, room overflow at 30, guest chat block, sp
   const chatBroadcast = await c1.nextMsg((m) => m.type === "chat");
   assert.equal(chatBroadcast.from, "Alice");
   assert.equal(chatBroadcast.text, "ลุยเลย!");
+
+  // Party invite / accept & trade relay
+  c2.send({ type: "party_invite", targetId: w1.id });
+  const inv = await c1.nextMsg((m) => m.type === "party_invite");
+  assert.equal(inv.fromId, w2.id);
+  c1.send({ type: "party_accept", leaderId: w2.id });
+  const joined = await c2.nextMsg((m) => m.type === "party_joined");
+  assert.equal(joined.memberId, w1.id);
+
+  c2.send({ type: "trade_offer", targetId: w1.id, gold: 120, item: null });
+  const offer = await c1.nextMsg((m) => m.type === "trade_offer");
+  assert.equal(offer.gold, 120);
+  c1.send({ type: "trade_respond", targetId: w2.id, tradeId: offer.tradeId, accept: true, gold: 120, item: null });
+  const trRes = await c2.nextMsg((m) => m.type === "trade_result");
+  assert.equal(trRes.accept, true);
 
   // 5. Fill room to 30 players and assert 31st lands in "บ้านศิลา 2"
   const extras = [c1, c2, c3];

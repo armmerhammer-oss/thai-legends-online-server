@@ -29,7 +29,7 @@ const ADMIN_KEY = String(process.env.ADMIN_KEY || "").trim();
 const PUBLIC_BASE_URL = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
 
 const ALLOWED_HERO_CLASSES = new Set(["muaythai", "swordsman", "archer", "mage"]);
-const ALLOWED_SERVER_IDS = new Set(["suwannaphum", "himmapan", "local"]);
+const ALLOWED_SERVER_IDS = new Set(["suwannaphum", "himmapan", "local", "sukhothai", "ayutthaya"]);
 const ADMIN_ONLY_GM_ACTIONS = new Set([
   "delete",
   "reset_password",
@@ -1818,8 +1818,8 @@ const server = http.createServer(async (req, res) => {
       const displayName = String(body.display_name || "").replace(/[\x00-\x1f\x7f]/g, "").trim();
       const heroClass = String(body.hero_class || "muaythai").trim().toLowerCase();
       const serverIdRaw = String(body.server_id || "suwannaphum").trim().toLowerCase();
-      if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 2) {
-        jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง (0-2)" });
+      if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 3) {
+        jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง (0-3)" });
         return;
       }
       if (displayName.length < 2 || displayName.length > 20 || /[<>]/.test(displayName)) {
@@ -1836,15 +1836,38 @@ const server = http.createServer(async (req, res) => {
       const level = Number.isFinite(parsedLevel) ? Math.min(60, Math.max(1, Math.trunc(parsedLevel))) : 1;
       const parsedGold = Number(body.gold);
       const gold = Number.isFinite(parsedGold) ? Math.min(999999999, Math.max(0, Math.trunc(parsedGold))) : 500;
+      const isRealmScoped = serverId === "sukhothai" || serverId === "ayutthaya";
       if (!Array.isArray(acc.characters)) acc.characters = [];
-      const existingSlot = acc.characters.find((c) => Number(c.slot_index) === slotIdx);
+      const sameSlot = (c) =>
+        isRealmScoped
+          ? Number(c.slot_index) === slotIdx && String(c.server_id || "") === serverId
+          : Number(c.slot_index) === slotIdx && !["sukhothai", "ayutthaya"].includes(String(c.server_id || ""));
+      const existingSlot = acc.characters.find(sameSlot);
       const rawCharId = String(body.character_id || "").trim();
       const charId = existingSlot && existingSlot.character_id
         ? String(existingSlot.character_id)
         : (CHAR_ID_RE.test(rawCharId) ? rawCharId : crypto.randomBytes(16).toString("hex"));
 
-      const entry = { slot_index: slotIdx, character_id: charId, display_name: displayName, hero_class: heroClass, server_id: serverId, level, gold, updated_at: new Date().toISOString() };
-      acc.characters = acc.characters.filter((c) => Number(c.slot_index) !== slotIdx);
+      let payloadData = existingSlot?.payload || undefined;
+      if (body.payload && typeof body.payload === "object") {
+        const serialized = JSON.stringify(body.payload);
+        if (serialized.length <= 20000) {
+          payloadData = JSON.parse(serialized);
+        }
+      }
+
+      const entry = {
+        slot_index: slotIdx,
+        character_id: charId,
+        display_name: displayName,
+        hero_class: heroClass,
+        server_id: serverId,
+        level,
+        gold,
+        ...(payloadData ? { payload: payloadData } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      acc.characters = acc.characters.filter((c) => !sameSlot(c));
       acc.characters.push(entry);
       acc.characters.sort((a, b) => Number(a.slot_index) - Number(b.slot_index));
       writeAccountsDb(db);
@@ -1860,11 +1883,16 @@ const server = http.createServer(async (req, res) => {
     const bearer = getBearerAccount(req, db);
     if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
     const slotIdx = Number(urlPath.slice("/api/characters/".length));
-    if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 2) {
+    if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 3) {
       jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง" });
       return;
     }
-    bearer.acc.characters = (Array.isArray(bearer.acc.characters) ? bearer.acc.characters : []).filter((c) => Number(c.slot_index) !== slotIdx);
+    const serverIdFilter = String(fullUrl.searchParams.get("server_id") || "").trim().toLowerCase();
+    bearer.acc.characters = (Array.isArray(bearer.acc.characters) ? bearer.acc.characters : []).filter((c) => {
+      if (Number(c.slot_index) !== slotIdx) return true;
+      if (serverIdFilter) return String(c.server_id || "").toLowerCase() !== serverIdFilter;
+      return false;
+    });
     writeAccountsDb(db);
     jsonResponse(req, res, 200, { ok: true, characters: bearer.acc.characters }, { "Cache-Control": "no-store" });
     return;

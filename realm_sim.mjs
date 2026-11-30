@@ -19,6 +19,7 @@ const MONSTER_TEMPLATES = [
   { id: "yaksha_1", kind: "forest_yaksha", x: 39, z: -3, maxHp: 260, gold: 55, exp: 74, respawnSec: 11.0 },
   { id: "yaksha_2", kind: "forest_yaksha", x: 36, z: 12, maxHp: 260, gold: 55, exp: 74, respawnSec: 11.0 },
   { id: "boss_demon_buffalo", kind: "demon_buffalo", x: 27, z: -28, maxHp: 1150, gold: 260, exp: 360, respawnSec: 22.0 },
+  { id: "boss_yaksha_overlord", kind: "yaksha_overlord", x: -32, z: -26, maxHp: 2600, gold: 780, exp: 1850, respawnSec: 30.0 },
 ];
 
 function createRoomMonsters() {
@@ -271,6 +272,112 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         const text = sanitizeText(msg.text, 120);
         if (!text) return;
         broadcastRoom(room, { type: "chat", from: conn.name, text });
+        return;
+      }
+
+      if (type === "party_invite") {
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || target.id === conn.id) return;
+        target.send({
+          type: "party_invite",
+          fromId: conn.id,
+          fromName: conn.name,
+          fromClass: conn.classId,
+        });
+        return;
+      }
+
+      if (type === "party_accept") {
+        const leader = room.players.get(String(msg.leaderId || ""));
+        if (!leader || leader.id === conn.id) return;
+        const joinedPayload = {
+          type: "party_joined",
+          leaderId: leader.id,
+          leaderName: leader.name,
+          leaderClass: leader.classId,
+          memberId: conn.id,
+          memberName: conn.name,
+          memberClass: conn.classId,
+        };
+        leader.send(joinedPayload);
+        conn.send(joinedPayload);
+        return;
+      }
+
+      if (type === "party_leave") {
+        broadcastRoom(room, { type: "party_leave", memberId: conn.id, memberName: conn.name });
+        return;
+      }
+
+      if (type === "trade_offer") {
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || target.id === conn.id) return;
+        const gold = Math.max(0, Math.min(999999, Math.trunc(Number(msg.gold) || 0)));
+        const rawItem = msg.item && typeof msg.item === "object" ? msg.item : null;
+        const item = rawItem
+          ? {
+              id: sanitizeText(rawItem.id, 48),
+              nameTh: sanitizeText(rawItem.nameTh, 48),
+              slot: sanitizeText(rawItem.slot, 16),
+              rarity: sanitizeText(rawItem.rarity, 16),
+              level: Math.max(1, Math.min(60, Math.trunc(Number(rawItem.level) || 1))),
+              plus: Math.max(0, Math.min(15, Math.trunc(Number(rawItem.plus) || 0))),
+              atkBonus: Math.max(0, Math.min(5000, Math.trunc(Number(rawItem.atkBonus) || 0))),
+              hpBonus: Math.max(0, Math.min(20000, Math.trunc(Number(rawItem.hpBonus) || 0))),
+              mpBonus: Math.max(0, Math.min(20000, Math.trunc(Number(rawItem.mpBonus) || 0))),
+            }
+          : null;
+        const tradeId = `tr_${now.toString(36)}_${conn.id}`;
+        target.send({
+          type: "trade_offer",
+          tradeId,
+          fromId: conn.id,
+          fromName: conn.name,
+          gold,
+          item,
+        });
+        return;
+      }
+
+      if (type === "trade_respond") {
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || target.id === conn.id) return;
+        const gold = Math.max(0, Math.min(999999, Math.trunc(Number(msg.gold) || 0)));
+        const rawItem = msg.item && typeof msg.item === "object" ? msg.item : null;
+        const item = rawItem
+          ? {
+              id: sanitizeText(rawItem.id, 48),
+              nameTh: sanitizeText(rawItem.nameTh, 48),
+              slot: sanitizeText(rawItem.slot, 16),
+              rarity: sanitizeText(rawItem.rarity, 16),
+              level: Math.max(1, Math.min(60, Math.trunc(Number(rawItem.level) || 1))),
+              plus: Math.max(0, Math.min(15, Math.trunc(Number(rawItem.plus) || 0))),
+              atkBonus: Math.max(0, Math.min(5000, Math.trunc(Number(rawItem.atkBonus) || 0))),
+              hpBonus: Math.max(0, Math.min(20000, Math.trunc(Number(rawItem.hpBonus) || 0))),
+              mpBonus: Math.max(0, Math.min(20000, Math.trunc(Number(rawItem.mpBonus) || 0))),
+            }
+          : null;
+        const resultPayload = {
+          type: "trade_result",
+          tradeId: sanitizeText(msg.tradeId, 48),
+          fromId: conn.id,
+          fromName: conn.name,
+          targetId: target.id,
+          targetName: target.name,
+          accept: Boolean(msg.accept),
+          gold,
+          item,
+        };
+        target.send(resultPayload);
+        conn.send(resultPayload);
+        return;
+      }
+
+      if (type === "guild_announce") {
+        const guildName = sanitizeText(msg.guildName, 24);
+        const text = sanitizeText(msg.text, 100);
+        if (!guildName || !text) return;
+        broadcastRoom(room, { type: "chat", from: `[กิลด์ ${guildName}] ${conn.name}`, text });
       }
     },
 
