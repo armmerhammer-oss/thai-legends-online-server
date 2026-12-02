@@ -2662,7 +2662,7 @@ const server = http.createServer(async (req, res) => {
       const serverId = String(fullUrl.searchParams.get("server_id") || "sukhothai").toLowerCase();
       const category = String(fullUrl.searchParams.get("category") || "cp").toLowerCase();
       const limit = Number(fullUrl.searchParams.get("limit") || 20);
-      const rankings = economyStore.getLiveRankings({ serverId, category, limit });
+      const rankings = store.getLiveRankings({ serverId, category, limit });
       jsonResponse(req, res, 200, { ok: true, serverId, category, rankings }, { "Cache-Control": "no-store" });
     } catch (err) {
       jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
@@ -2674,7 +2674,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const serverId = String(fullUrl.searchParams.get("server_id") || "sukhothai").toLowerCase();
       const q = String(fullUrl.searchParams.get("q") || "");
-      const auctions = economyStore.listAuctions({ serverId, q });
+      const auctions = store.listAuctions({ serverId, q });
       jsonResponse(req, res, 200, { ok: true, serverId, auctions }, { "Cache-Control": "no-store" });
     } catch (err) {
       jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
@@ -2689,7 +2689,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const { serverId, charId } = resolveEconomyIds(bearer, body);
-      const out = await economyStore.createAuction({
+      const out = await store.createAuction({
         accountKey: bearer.key,
         serverId,
         charId,
@@ -2713,7 +2713,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const { serverId, charId } = resolveEconomyIds(bearer, body);
-      const out = await economyStore.placeAuctionBid({
+      const out = await store.placeAuctionBid({
         accountKey: bearer.key,
         serverId,
         charId,
