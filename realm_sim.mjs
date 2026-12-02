@@ -420,6 +420,7 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
     yaw: Number(p.yaw.toFixed(3)),
     anim: p.anim,
     stallTitle: p.stallTitle || "",
+    stallItemsCount: Array.isArray(p.stallItems) ? p.stallItems.length : 0,
     faction: p.faction || "neutral",
     level: Number(p.level || 1),
     hp: Math.round(Number(p.hp || 100)),
@@ -1167,8 +1168,86 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
       }
 
       if (type === "stall_open" || type === "stall_close") {
-        conn.stallTitle = type === "stall_open" ? sanitizeText(msg.title || "ร้านค้าจอมยุทธ์", 32) : "";
-        broadcastRoom(room, { type: "stall_update", id: conn.id, name: conn.name, stallTitle: conn.stallTitle });
+        if (type === "stall_close") {
+          conn.stallTitle = "";
+          conn.stallItems = [];
+        } else {
+          conn.stallTitle = sanitizeText(msg.title || "ร้านค้าจอมยุทธ์", 32);
+          const rawItems = Array.isArray(msg.items) ? msg.items.slice(0, 8) : [];
+          conn.stallItems = rawItems
+            .map((it, idx) => ({
+              id: sanitizeText(it?.id || `si_${idx}`, 48),
+              templateId: sanitizeText(it?.templateId || "", 48),
+              nameTh: sanitizeText(it?.nameTh || "ไอเทมตั้งแผง", 48),
+              slot: sanitizeText(it?.slot || "weapon", 20),
+              rarity: sanitizeText(it?.rarity || "common", 20),
+              enhanceLevel: Math.max(0, Math.min(15, Math.trunc(Number(it?.enhanceLevel || 0)))),
+              atkBonus: Math.max(0, Math.trunc(Number(it?.atkBonus || 0))),
+              defBonus: Math.max(0, Math.trunc(Number(it?.defBonus || 0))),
+              hpBonus: Math.max(0, Math.trunc(Number(it?.hpBonus || 0))),
+              priceGold: Math.max(10, Math.min(50_000_000, Math.trunc(Number(it?.priceGold || 100)))),
+            }))
+            .filter((it) => it.id && it.nameTh);
+        }
+        broadcastRoom(room, {
+          type: "stall_update",
+          id: conn.id,
+          name: conn.name,
+          stallTitle: conn.stallTitle,
+          stallItemsCount: Array.isArray(conn.stallItems) ? conn.stallItems.length : 0,
+        });
+        return;
+      }
+
+      if (type === "stall_inspect") {
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || !target.stallTitle) {
+          conn.send({ type: "error", code: "stall_not_found", message: "ไม่พบแผงลอยที่เปิดอยู่" });
+          return;
+        }
+        conn.send({
+          type: "stall_contents",
+          ownerId: target.id,
+          ownerName: target.name,
+          stallTitle: target.stallTitle,
+          items: Array.isArray(target.stallItems) ? target.stallItems : [],
+        });
+        return;
+      }
+
+      if (type === "stall_buy") {
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || target.id === conn.id || !target.stallTitle || !Array.isArray(target.stallItems)) {
+          conn.send({ type: "error", code: "stall_unavailable", message: "แผงลอยปิดอยู่หรือไม่สามารถซื้อได้" });
+          return;
+        }
+        const itemId = String(msg.itemId || "");
+        const idx = target.stallItems.findIndex((it) => it.id === itemId);
+        if (idx === -1) {
+          conn.send({ type: "error", code: "stall_item_sold", message: "สินค้าถูกซื้อไปแล้ว" });
+          return;
+        }
+        const [soldItem] = target.stallItems.splice(idx, 1);
+        target.send({
+          type: "stall_sold",
+          itemId: soldItem.id,
+          itemName: soldItem.nameTh,
+          buyerName: conn.name,
+          priceGold: soldItem.priceGold,
+        });
+        conn.send({
+          type: "stall_bought",
+          ownerId: target.id,
+          ownerName: target.name,
+          item: soldItem,
+        });
+        broadcastRoom(room, {
+          type: "stall_update",
+          id: target.id,
+          name: target.name,
+          stallTitle: target.stallTitle,
+          stallItemsCount: target.stallItems.length,
+        });
         return;
       }
 

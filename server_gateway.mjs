@@ -2657,6 +2657,78 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (urlPath === "/api/rankings" && req.method === "GET") {
+    try {
+      const serverId = String(fullUrl.searchParams.get("server_id") || "sukhothai").toLowerCase();
+      const category = String(fullUrl.searchParams.get("category") || "cp").toLowerCase();
+      const limit = Number(fullUrl.searchParams.get("limit") || 20);
+      const rankings = economyStore.getLiveRankings({ serverId, category, limit });
+      jsonResponse(req, res, 200, { ok: true, serverId, category, rankings }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auction/list" && req.method === "GET") {
+    try {
+      const serverId = String(fullUrl.searchParams.get("server_id") || "sukhothai").toLowerCase();
+      const q = String(fullUrl.searchParams.get("q") || "");
+      const auctions = economyStore.listAuctions({ serverId, q });
+      jsonResponse(req, res, 200, { ok: true, serverId, auctions }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auction/create" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await economyStore.createAuction({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        startPrice: Number(body.start_price ?? body.startPrice ?? 100),
+        buyoutPrice: Number(body.buyout_price ?? body.buyoutPrice ?? 0),
+        durationHours: Number(body.duration_hours ?? body.durationHours ?? 12),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auction/bid" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await economyStore.placeAuctionBid({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        auctionId: String(body.auction_id || body.auctionId || ""),
+        bidAmount: Number(body.bid_amount ?? body.bidAmount ?? 0),
+        buyout: Boolean(body.buyout),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
   if (urlPath === "/api/payments/packages" && req.method === "GET") {
     jsonResponse(
       req,

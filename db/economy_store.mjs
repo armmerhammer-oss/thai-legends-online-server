@@ -84,6 +84,7 @@ function defaultState() {
     characters: Object.create(null),
     items: Object.create(null),
     listings: [],
+    auctions: [],
     trades: Object.create(null),
     mailbox: [],
     codex: Object.create(null),
@@ -1062,7 +1063,7 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
           ch.exp = Math.max(0, Number(ch.exp || 0) + expAdd);
           let leveledUp = false;
           while (ch.level < 120) {
-            const need = Math.round(120 * Math.pow(Math.max(1, ch.level), 1.38));
+            const need = expToNextForLevel(ch.level);
             if (ch.exp < need) break;
             ch.exp -= need;
             ch.level += 1;
@@ -1154,6 +1155,269 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
             credited: add,
             externalTxnId,
           };
+        },
+        { idempotencyKey },
+      );
+    },
+
+    getLiveRankings({ serverId = "sukhothai", category = "cp", limit = 20 } = {}) {
+      const lim = Math.max(1, Math.min(50, Math.trunc(Number(limit) || 20)));
+      const cat = String(category || "cp").toLowerCase();
+      if (cat === "guild") {
+        const guilds = Object.values(state.guilds || {})
+          .filter((g) => !serverId || g.serverId === serverId)
+          .map((g) => ({
+            id: g.id,
+            name: g.name,
+            leaderName: g.leaderName,
+            level: Number(g.level || 1),
+            memberCount: Array.isArray(g.members) ? g.members.length : 0,
+            donatedGold: Number(g.donatedGold || 0),
+            score: Number(g.level || 1) * 10000 + Number(g.donatedGold || 0),
+          }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, lim)
+          .map((g, idx) => ({ rank: idx + 1, ...g }));
+        return guilds;
+      }
+
+      const itemsByChar = Object.create(null);
+      for (const item of Object.values(state.items || {})) {
+        if (item && item.state === "equipped" && item.ownerCharId) {
+          if (!itemsByChar[item.ownerCharId]) itemsByChar[item.ownerCharId] = [];
+          itemsByChar[item.ownerCharId].push(item);
+        }
+      }
+
+      const rows = Object.values(state.characters || {})
+        .filter((ch) => ch && (!serverId || ch.serverId === serverId))
+        .map((ch) => {
+          const eq = itemsByChar[ch.charId] || [];
+          const stats = ch.allocatedStats || {};
+          const statSum =
+            Number(stats.str || 0) + Number(stats.agi || 0) + Number(stats.int || 0) + Number(stats.vit || 0);
+          let eqCp = 0;
+          for (const it of eq) {
+            const mult = 1 + Number(it.enhanceLevel || 0) * 0.14;
+            eqCp += Math.round(
+              (Number(it.atkBonus || 0) * 3.2 +
+                Number(it.defBonus || 0) * 2.4 +
+                Number(it.hpBonus || 0) * 0.35 +
+                Number(it.critBonus || 0) * 180) *
+                mult,
+            );
+          }
+          const cp =
+            Math.round(Number(ch.level || 1) * 185 + statSum * 6 + Number(ch.classTier || 1) * 450 + Number(ch.towerFloor || 1) * 25) +
+            eqCp;
+          return {
+            charId: ch.charId,
+            displayName: ch.displayName || "ผู้กล้าบ้านศิลา",
+            heroClass: ch.heroClass || "muaythai",
+            highClassId: ch.highClassId || "",
+            faction: ch.faction || "neutral",
+            level: Number(ch.level || 1),
+            gold: Number(ch.gold || 0),
+            towerFloor: Number(ch.towerFloor || 1),
+            cp,
+          };
+        });
+
+      rows.sort((a, b) => {
+        if (cat === "level") return b.level - a.level || b.cp - a.cp;
+        if (cat === "gold") return b.gold - a.gold || b.cp - a.cp;
+        if (cat === "tower") return b.towerFloor - a.towerFloor || b.cp - a.cp;
+        return b.cp - a.cp || b.level - a.level;
+      });
+      return rows.slice(0, lim).map((r, idx) => ({ rank: idx + 1, ...r }));
+    },
+
+    listAuctions({ serverId = "sukhothai", q = "" } = {}) {
+      if (!Array.isArray(state.auctions)) state.auctions = [];
+      const now = Date.now();
+      const search = String(q || "").trim().toLowerCase();
+      return state.auctions
+        .filter((a) => {
+          if (!a || a.status !== "active") return false;
+          if (Number(a.endsAt || 0) <= now) return false;
+          if (serverId && a.serverId !== serverId) return false;
+          if (search && !String(a.item?.nameTh || "").toLowerCase().includes(search)) return false;
+          return true;
+        })
+        .sort((a, b) => Number(a.endsAt || 0) - Number(b.endsAt || 0))
+        .slice(0, 60);
+    },
+
+    async createAuction({
+      accountKey,
+      serverId = "sukhothai",
+      charId,
+      itemUid,
+      startPrice = 100,
+      buyoutPrice = 0,
+      durationHours = 12,
+      idempotencyKey = "",
+    }) {
+      return withTransaction(
+        ({ ensureChar }) => {
+          if (!Array.isArray(state.auctions)) state.auctions = [];
+          const seller = ensureChar(accountKey, serverId, charId);
+          const item = state.items[String(itemUid || "")];
+          if (!item || item.ownerCharId !== seller.charId) throw createError(404, "ไม่พบไอเทมของคุณ");
+          if (item.state !== "bag") throw createError(400, "กรุณาถอดไอเทมลงกระเป๋าก่อนประมูล");
+          if (item.locked || item.tradable === false) throw createError(400, "ไอเทมติดตัวหรือล็อกอยู่ ไม่สามารถประมูลได้");
+
+          const start = Math.max(50, Math.min(50_000_000, Math.trunc(Number(startPrice) || 100)));
+          const buyout =
+            Number(buyoutPrice || 0) > start
+              ? Math.min(80_000_000, Math.trunc(Number(buyoutPrice)))
+              : 0;
+          const hrs = Math.max(1, Math.min(48, Math.trunc(Number(durationHours) || 12)));
+          item.state = "auction";
+          const auction = {
+            id: `auc_${crypto.randomBytes(6).toString("hex")}`,
+            serverId,
+            sellerAccountKey: accountKey,
+            sellerCharId: seller.charId,
+            sellerName: seller.displayName || "ผู้กล้า",
+            itemUid: item.uid,
+            item: {
+              templateId: item.templateId,
+              nameTh: item.nameTh,
+              slot: item.slot,
+              rarity: item.rarity,
+              gradeColor: item.gradeColor || 1,
+              enhanceLevel: Number(item.enhanceLevel || 0),
+              atkBonus: Number(item.atkBonus || 0),
+              defBonus: Number(item.defBonus || 0),
+              hpBonus: Number(item.hpBonus || 0),
+              critBonus: Number(item.critBonus || 0),
+              minLevel: Number(item.minLevel || 1),
+            },
+            startPrice: start,
+            currentBid: start,
+            buyoutPrice: buyout,
+            highBidderAccountKey: "",
+            highBidderCharId: "",
+            highBidderName: "",
+            bidCount: 0,
+            status: "active",
+            createdAt: Date.now(),
+            endsAt: Date.now() + hrs * 3600_000,
+          };
+          state.auctions.unshift(auction);
+          if (state.auctions.length > 300) state.auctions.length = 300;
+          return { ok: true, auction };
+        },
+        { idempotencyKey },
+      );
+    },
+
+    async placeAuctionBid({
+      accountKey,
+      serverId = "sukhothai",
+      charId,
+      auctionId,
+      bidAmount = 0,
+      buyout = false,
+      idempotencyKey = "",
+    }) {
+      return withTransaction(
+        ({ ensureChar, appendLedger }) => {
+          if (!Array.isArray(state.auctions)) state.auctions = [];
+          const bidder = ensureChar(accountKey, serverId, charId);
+          const auction = state.auctions.find((a) => a.id === String(auctionId || ""));
+          if (!auction || auction.status !== "active") throw createError(404, "ไม่พบรายการประมูลที่เปิดอยู่");
+          if (Number(auction.endsAt || 0) <= Date.now()) {
+            auction.status = "expired";
+            const expItem = state.items[auction.itemUid];
+            if (expItem && expItem.state === "auction") {
+              if (auction.highBidderCharId && state.characters[auction.highBidderCharId]) {
+                expItem.ownerCharId = auction.highBidderCharId;
+                expItem.ownerAccountKey = auction.highBidderAccountKey;
+              }
+              expItem.state = "bag";
+            }
+            throw createError(400, "รายการประมูลนี้หมดเวลาแล้ว");
+          }
+          if (auction.sellerCharId === bidder.charId) throw createError(400, "ไม่สามารถประมูลไอเทมของตัวเองได้");
+
+          const isBuyout =
+            Boolean(buyout) ||
+            (auction.buyoutPrice > 0 && Number(bidAmount || 0) >= auction.buyoutPrice);
+          const minRequired = auction.bidCount === 0 ? auction.startPrice : Math.ceil(auction.currentBid * 1.05);
+          const payGold = isBuyout && auction.buyoutPrice > 0 ? auction.buyoutPrice : Math.trunc(Number(bidAmount) || 0);
+          if (payGold < minRequired && !isBuyout) {
+            throw createError(400, `ราคาประมูลขั้นต่ำคือ ${minRequired.toLocaleString()} G`);
+          }
+          if (Number(bidder.gold || 0) < payGold) {
+            throw createError(400, "ทองคำไม่เพียงพอสำหรับประมูล");
+          }
+
+          if (auction.highBidderCharId && state.characters[auction.highBidderCharId]) {
+            const prevBidder = state.characters[auction.highBidderCharId];
+            prevBidder.gold = Number(prevBidder.gold || 0) + Number(auction.currentBid || 0);
+            appendLedger({
+              idempotencyKey: `${idempotencyKey || auction.id}_refund_${auction.bidCount}`,
+              serverId,
+              accountKey: prevBidder.accountKey,
+              charId: prevBidder.charId,
+              reasonCode: "auction_outbid_refund",
+              deltaGold: Number(auction.currentBid || 0),
+              deltaDiamonds: 0,
+              balanceAfterGold: prevBidder.gold,
+              meta: { auctionId: auction.id },
+            });
+          }
+
+          bidder.gold = Number(bidder.gold || 0) - payGold;
+          appendLedger({
+            idempotencyKey,
+            serverId,
+            accountKey,
+            charId: bidder.charId,
+            reasonCode: isBuyout ? "auction_buyout" : "auction_bid_lock",
+            deltaGold: -payGold,
+            deltaDiamonds: 0,
+            balanceAfterGold: bidder.gold,
+            meta: { auctionId: auction.id },
+          });
+
+          auction.currentBid = payGold;
+          auction.highBidderAccountKey = accountKey;
+          auction.highBidderCharId = bidder.charId;
+          auction.highBidderName = bidder.displayName || "ผู้กล้า";
+          auction.bidCount = Number(auction.bidCount || 0) + 1;
+
+          if (isBuyout) {
+            const taxGold = Math.max(1, Math.round(payGold * 0.08));
+            const netGold = Math.max(1, payGold - taxGold);
+            const seller = state.characters[auction.sellerCharId];
+            if (seller) {
+              seller.gold = Number(seller.gold || 0) + netGold;
+              appendLedger({
+                idempotencyKey: `${idempotencyKey || auction.id}_settle`,
+                serverId,
+                accountKey: seller.accountKey,
+                charId: seller.charId,
+                reasonCode: "auction_sale_payout",
+                deltaGold: netGold,
+                deltaDiamonds: 0,
+                balanceAfterGold: seller.gold,
+                meta: { auctionId: auction.id, taxGold },
+              });
+            }
+            const item = state.items[auction.itemUid];
+            if (item) {
+              item.ownerCharId = bidder.charId;
+              item.ownerAccountKey = accountKey;
+              item.state = "bag";
+            }
+            auction.status = "sold";
+            auction.settledAt = Date.now();
+          }
+
+          return { ok: true, auction, gold: bidder.gold, settled: isBuyout };
         },
         { idempotencyKey },
       );
