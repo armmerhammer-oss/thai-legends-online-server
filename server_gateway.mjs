@@ -4,31 +4,41 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { renderAdminDashboardHtml, GM_ITEM_CATALOG, GM_TELEPORT_ZONES } from "./admin_panel.mjs";
 import { handleRealmUpgrade } from "./realm_ws.mjs";
-import { createRealmSim } from "./realm_sim.mjs";
+import { createRealmSim, getWeeklyEventState } from "./realm_sim.mjs";
+import { createEconomyStore } from "./db/economy_store.mjs";
+import { createMarketplaceService } from "./economy/marketplace.mjs";
+import { createDirectTradeService } from "./economy/direct_trade.mjs";
+import { createDiamondShopService } from "./economy/diamond_shop.mjs";
 
-const PORT = Number(process.env.PORT || 10000);
-const HOST = process.env.HOST || "0.0.0.0";
-const GODOT_WS_PORT = Number(process.env.GODOT_WS_PORT || 24565);
-const GODOT_BIN = process.env.GODOT_BIN || "";
-const GODOT_PCK = process.env.GODOT_PCK || "";
+export function createGatewayApp(options = {}) {
+const PORT = Number(options.port ?? process.env.PORT ?? 10000);
+const HOST = String(options.host ?? process.env.HOST ?? "0.0.0.0");
+const GODOT_WS_PORT = Number(options.godotWsPort ?? process.env.GODOT_WS_PORT ?? 24565);
+const GODOT_BIN = String(options.godotBin ?? process.env.GODOT_BIN ?? "");
+const GODOT_PCK = String(options.godotPck ?? process.env.GODOT_PCK ?? "");
 const WEB_DIR = path.resolve(
-  process.env.WEB_DIR || path.join(process.cwd(), "ThaiLegendsOnline_Web")
+  options.webDir || process.env.WEB_DIR || path.join(process.cwd(), "ThaiLegendsOnline_Web")
 );
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), "data"));
+const DATA_DIR = path.resolve(options.dataDir || process.env.DATA_DIR || path.join(process.cwd(), "data"));
+const DATABASE_URL = String(options.databaseUrl ?? process.env.DATABASE_URL ?? "").trim();
 const ACCOUNTS_PATH = path.join(DATA_DIR, "accounts.json");
 const SERVER_STATE_PATH = path.join(DATA_DIR, "server_state.json");
 const GM_AUDIT_PATH = path.join(DATA_DIR, "gm_audit.json");
 const SECRET_KEY_PATH = path.join(DATA_DIR, "secret.key");
-const ENABLE_GAME_SPAWN = process.env.SPAWN_GODOT_SERVER !== "0" && Boolean(GODOT_BIN);
-const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || "").trim();
-const GOOGLE_CLIENT_SECRET = String(process.env.GOOGLE_CLIENT_SECRET || "").trim();
+const ENABLE_GAME_SPAWN = (options.spawnGodot ?? process.env.SPAWN_GODOT_SERVER) !== "0" && Boolean(GODOT_BIN);
+const GOOGLE_CLIENT_ID = String(options.googleClientId ?? process.env.GOOGLE_CLIENT_ID ?? "").trim();
+const GOOGLE_CLIENT_SECRET = String(options.googleClientSecret ?? process.env.GOOGLE_CLIENT_SECRET ?? "").trim();
+const EMAIL_PROVIDER_KEY = String(options.emailProviderKey ?? process.env.EMAIL_PROVIDER_KEY ?? "").trim();
+const APP_ENV = String(options.appEnv ?? process.env.APP_ENV ?? process.env.NODE_ENV ?? "development").trim().toLowerCase();
+const EXPOSE_DEV_OTP = Boolean(options.exposeTestOtp) || (!EMAIL_PROVIDER_KEY && APP_ENV !== "production");
 const REQUIRE_ADMIN_APPROVAL_ENV = process.env.REQUIRE_ADMIN_APPROVAL === "1";
-const ADMIN_KEY = String(process.env.ADMIN_KEY || "").trim();
-const PUBLIC_BASE_URL = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+const ADMIN_KEY = String(options.adminKey ?? process.env.ADMIN_KEY ?? "").trim();
+const PUBLIC_BASE_URL = String(options.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, "");
 
-const ALLOWED_HERO_CLASSES = new Set(["muaythai", "swordsman", "archer", "mage"]);
+const ALLOWED_HERO_CLASSES = new Set(["muaythai", "swordsman", "archer", "mage", "brahmin"]);
 const ALLOWED_SERVER_IDS = new Set(["suwannaphum", "himmapan", "local", "sukhothai", "ayutthaya"]);
 const ADMIN_ONLY_GM_ACTIONS = new Set([
   "delete",
@@ -60,6 +70,10 @@ const pendingGoogleAuth = new Map();
 const rateLimitBuckets = new Map();
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+const store = createEconomyStore({ dataDir: DATA_DIR, databaseUrl: DATABASE_URL });
+const marketplace = createMarketplaceService(store);
+const directTrade = createDirectTradeService(store);
+const diamondShop = createDiamondShopService(store);
 
 function loadOrCreateSecret() {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
@@ -227,6 +241,7 @@ function getClientIp(req) {
 }
 
 function checkRateLimit(bucketKey, maxHits, windowMs) {
+  if (options.disableRateLimit) return { allowed: true, retryAfterSec: 0 };
   const now = Date.now();
   if (rateLimitBuckets.size >= RATE_LIMIT_MAX_BUCKETS) {
     for (const [k, v] of rateLimitBuckets.entries()) {
@@ -389,6 +404,10 @@ function verifyToken(token) {
   }
 }
 
+function hashOtpCode(code) {
+  return crypto.createHash("sha256").update(`${SESSION_SECRET}:otp:${String(code || "")}`).digest("hex");
+}
+
 function getBearerAccount(req, db) {
   const authHeader = String(req.headers.authorization || "");
   if (!authHeader.startsWith("Bearer ")) return null;
@@ -401,7 +420,39 @@ function getBearerAccount(req, db) {
   checkAutoUnban(acc, db);
   if ((acc.status || "active") !== "active") return null;
   if (Number(claims.tv || 1) !== Number(acc.token_version || 1)) return null;
-  return { acc, key };
+  if (acc.active_session_id && claims.sid !== acc.active_session_id) {
+    return { sessionReplaced: true };
+  }
+  return { acc, key, claims };
+}
+
+function requireBearer(req, res, db, expiredMsg = "กรุณาเข้าสู่ระบบใหม่อีกครั้ง") {
+  const b = getBearerAccount(req, db);
+  if (!b) {
+    jsonResponse(req, res, 401, { ok: false, kicked: true, error: expiredMsg }, { "Cache-Control": "no-store" });
+    return null;
+  }
+  if (b.sessionReplaced) {
+    jsonResponse(req, res, 401, { ok: false, kicked: true, session_replaced: true, error: "บัญชีนี้ถูกเข้าสู่ระบบจากอุปกรณ์อื่นแล้ว" }, { "Cache-Control": "no-store" });
+    return null;
+  }
+  return b;
+}
+
+function resolveEconomyIds(bearer, body = {}, searchParams = null) {
+  const rawSrv = String(body.server_id || searchParams?.get("server_id") || "sukhothai").trim().toLowerCase();
+  const serverId = ALLOWED_SERVER_IDS.has(rawSrv) ? rawSrv : "sukhothai";
+  const rawChar = String(body.char_id || body.character_id || searchParams?.get("char_id") || "").trim();
+  const slotFallback = Array.isArray(bearer?.acc?.characters) && bearer.acc.characters[0]?.character_id
+    ? String(bearer.acc.characters[0].character_id)
+    : `${bearer.key}_${serverId}_0`;
+  const charId = CHAR_ID_RE.test(rawChar) ? rawChar : (rawChar || slotFallback);
+  return { serverId, charId };
+}
+
+function getIdempotencyKey(req, body = {}) {
+  const k = String(body.idempotency_key || req.headers["idempotency-key"] || "").trim();
+  return k ? k.slice(0, 96) : "";
 }
 
 function jsonResponse(req, res, statusCode, data, extraHeaders = {}, isAdminRoute = false) {
@@ -493,6 +544,8 @@ function upsertGoogleAccount(payload, clientIp) {
     db.accounts[key] = {
       id: crypto.randomUUID(),
       username: displayHandle,
+      email: emailRaw.toLowerCase(),
+      email_verified: true,
       recovery_hint: emailRaw.toLowerCase(),
       auth_provider: "google",
       role: "player",
@@ -515,12 +568,16 @@ function upsertGoogleAccount(payload, clientIp) {
   if (acc.status === "banned") {
     return { ok: false, status: 403, error: `บัญชี Google นี้ถูกระงับการใช้งาน${acc.ban_reason ? " (" + acc.ban_reason + ")" : ""}` };
   }
+  acc.email_verified = true;
+  const sid = crypto.randomBytes(8).toString("hex");
+  acc.active_session_id = sid;
   acc.last_ip = clientIp || acc.last_ip || "";
   writeAccountsDb(db);
   const token = signToken({
     sub: key,
     id: acc.id,
     tv: Number(acc.token_version || 1),
+    sid,
     exp: Date.now() + 1000 * 60 * 60 * 24 * 30,
   });
   return {
@@ -533,6 +590,7 @@ function upsertGoogleAccount(payload, clientIp) {
       status: acc.status || "active",
       role: acc.role || "player",
       auth_provider: acc.auth_provider || "google",
+      email_verified: true,
     },
     characters: Array.isArray(acc.characters) ? acc.characters : [],
   };
@@ -543,6 +601,7 @@ function buildAdminSnapshot() {
   const srv = readServerState();
   const audit = readGmAudit();
   const now = Date.now();
+  const economy = store.getEconomyTelemetry();
 
   let totalCharacters = 0;
   let pendingCount = 0;
@@ -565,6 +624,8 @@ function buildAdminSnapshot() {
       dbKey,
       id: acc.id,
       username: acc.username || dbKey,
+      email: acc.email || "",
+      email_verified: Boolean(acc.email_verified),
       recovery_hint: acc.recovery_hint || "",
       auth_provider: acc.auth_provider || "password",
       role: acc.role || "player",
@@ -589,6 +650,7 @@ function buildAdminSnapshot() {
     serverState: srv,
     accounts,
     giftCodes,
+    economy,
     audit: Array.isArray(audit.entries) ? audit.entries.slice(0, 150) : [],
     stats: {
       totalAccounts: accounts.length,
@@ -596,7 +658,7 @@ function buildAdminSnapshot() {
       pendingCount,
       bannedCount,
       mutedCount,
-      totalGold,
+      totalGold: Math.max(totalGold, Number(economy?.circulatingGold || 0)),
       uptimeSec: Math.floor(process.uptime()),
       memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     },
@@ -1035,11 +1097,8 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/auth/me" && req.method === "GET") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) {
-      jsonResponse(req, res, 401, { ok: false, error: "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" });
-      return;
-    }
+    const bearer = requireBearer(req, res, db, "เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+    if (!bearer) return;
     const st = readServerState();
     if (st.maintenance && (bearer.acc.role || "player") !== "gm") {
       jsonResponse(req, res, 503, { ok: false, error: st.maintenance_message }, { "Cache-Control": "no-store" });
@@ -1050,6 +1109,9 @@ const server = http.createServer(async (req, res) => {
       account: {
         id: bearer.acc.id,
         username: bearer.acc.username,
+        email: bearer.acc.email || "",
+        email_verified: Boolean(bearer.acc.email_verified),
+        otp_deadline_at: Number(bearer.acc.otp_deadline_at || 0),
         status: bearer.acc.status || "active",
         role: bearer.acc.role || "player",
         auth_provider: bearer.acc.auth_provider || "password",
@@ -1216,13 +1278,18 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const rawUser = String(body.username || "").trim();
       const password = String(body.password || "");
-      const recoveryHint = String(body.recovery_hint || "").trim().toLowerCase();
+      const email = String(body.email || "").trim().toLowerCase();
+      const recoveryHint = String(body.recovery_hint || email || "").trim().toLowerCase();
       if (!/^[a-zA-Z0-9_]{3,16}$/.test(rawUser)) {
         jsonResponse(req, res, 400, { ok: false, error: "ชื่อผู้ใช้ต้องเป็น a-z, A-Z, 0-9 หรือ _ ยาว 3–16 ตัวอักษร" }, { "Cache-Control": "no-store" });
         return;
       }
       if (password.length < 4 || password.length > 64) {
         jsonResponse(req, res, 400, { ok: false, error: "รหัสผ่านต้องยาว 4–64 ตัวอักษร" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        jsonResponse(req, res, 400, { ok: false, error: "รูปแบบอีเมลไม่ถูกต้อง" }, { "Cache-Control": "no-store" });
         return;
       }
       const db = readAccountsDb();
@@ -1232,16 +1299,26 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const accountId = crypto.randomUUID();
-      const initialStatus = st.require_approval ? "pending" : "active";
+      const isUserGm = /^usergm/i.test(rawUser);
+      const initialStatus = (st.require_approval || isUserGm) ? "pending" : "active";
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const sid = crypto.randomBytes(8).toString("hex");
+      const nowMs = Date.now();
       db.accounts[key] = {
         id: accountId,
         username: rawUser,
+        email,
+        email_verified: false,
+        otp_code_hash: hashOtpCode(otpCode),
+        otp_expires_at: nowMs + 15 * 60_000,
+        otp_deadline_at: nowMs + 3 * 24 * 60 * 60 * 1000,
         password_hash: hashPassword(password),
         recovery_hint: recoveryHint,
         auth_provider: "password",
         role: "player",
         status: initialStatus,
         token_version: 1,
+        active_session_id: initialStatus === "active" ? sid : "",
         last_ip: clientIp,
         created_at: new Date().toISOString(),
         characters: [],
@@ -1249,22 +1326,114 @@ const server = http.createServer(async (req, res) => {
         pending_commands: [],
       };
       writeAccountsDb(db);
+      recordGmAudit("register_password", rawUser, `email=${email || "-"} status=${initialStatus} ip=${clientIp}`);
       if (initialStatus === "pending") {
         jsonResponse(req, res, 201, {
           ok: true,
           pending: true,
-          message: "สมัครสมาชิกสำเร็จ กรุณารอแอดมินอนุมัติบัญชีที่หน้า /admin ก่อนเข้าเล่น",
-          account: { id: accountId, username: rawUser, status: "pending" },
+          requires_gm_approval: isUserGm,
+          message: isUserGm
+            ? "บัญชี usergm ต้องรอแอดมินอนุมัติที่หน้า /admin ก่อนเข้าเล่น"
+            : "สมัครสมาชิกสำเร็จ กรุณารอแอดมินอนุมัติบัญชีที่หน้า /admin ก่อนเข้าเล่น",
+          account: { id: accountId, username: rawUser, status: "pending", email, email_verified: false },
         }, { "Cache-Control": "no-store" });
         return;
       }
-      const token = signToken({ sub: key, id: accountId, tv: 1, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
+      const token = signToken({ sub: key, id: accountId, tv: 1, sid, exp: Date.now() + 1000 * 60 * 60 * 24 * 30 });
       jsonResponse(req, res, 201, {
         ok: true,
         pending: false,
         token,
-        account: { id: accountId, username: rawUser, status: "active", role: "player", auth_provider: "password", created_at: db.accounts[key].created_at },
+        otp_sent: Boolean(email),
+        ...(EXPOSE_DEV_OTP ? { dev_otp: otpCode } : {}),
+        account: {
+          id: accountId,
+          username: rawUser,
+          email,
+          email_verified: false,
+          otp_deadline_at: db.accounts[key].otp_deadline_at,
+          status: "active",
+          role: "player",
+          auth_provider: "password",
+          created_at: db.accounts[key].created_at,
+        },
         characters: [],
+      }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auth/verify-otp" && req.method === "POST") {
+    const rl = checkRateLimit(`auth_otp:${clientIp}`, 15, 15 * 60_000);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "verify-otp"); return; }
+    try {
+      const body = await readJsonBody(req);
+      const code = String(body.code || body.otp || "").trim();
+      const db = readAccountsDb();
+      let acc = null;
+      const bearer = getBearerAccount(req, db);
+      if (bearer && !bearer.sessionReplaced) {
+        acc = bearer.acc;
+      } else {
+        const key = String(body.username || "").trim().toLowerCase();
+        acc = key ? db.accounts[key] : null;
+      }
+      if (!acc) {
+        jsonResponse(req, res, 404, { ok: false, error: "ไม่พบบัญชีผู้ใช้" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      if (!code || acc.otp_code_hash !== hashOtpCode(code)) {
+        jsonResponse(req, res, 400, { ok: false, error: "รหัส OTP ไม่ถูกต้อง" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      if (Date.now() > Number(acc.otp_expires_at || 0)) {
+        jsonResponse(req, res, 400, { ok: false, error: "รหัส OTP หมดอายุแล้ว กรุณาขอรหัสใหม่" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      acc.email_verified = true;
+      acc.otp_code_hash = "";
+      acc.otp_expires_at = 0;
+      writeAccountsDb(db);
+      recordGmAudit("verify_email_otp", acc.username, `Email verified (${acc.email || "-"})`);
+      jsonResponse(req, res, 200, { ok: true, email_verified: true, message: "ยืนยันอีเมลสำเร็จแล้ว" }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/auth/resend-otp" && req.method === "POST") {
+    const rl = checkRateLimit(`auth_resend_otp:${clientIp}`, 5, 15 * 60_000);
+    if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "resend-otp"); return; }
+    try {
+      const body = await readJsonBody(req);
+      const db = readAccountsDb();
+      let acc = null;
+      const bearer = getBearerAccount(req, db);
+      if (bearer && !bearer.sessionReplaced) acc = bearer.acc;
+      else if (body.username) acc = db.accounts[String(body.username).trim().toLowerCase()];
+      if (!acc) {
+        jsonResponse(req, res, 404, { ok: false, error: "ไม่พบบัญชีผู้ใช้" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      if (body.email) {
+        const em = String(body.email).trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+          jsonResponse(req, res, 400, { ok: false, error: "รูปแบบอีเมลไม่ถูกต้อง" }, { "Cache-Control": "no-store" });
+          return;
+        }
+        acc.email = em;
+      }
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      acc.otp_code_hash = hashOtpCode(otpCode);
+      acc.otp_expires_at = Date.now() + 15 * 60_000;
+      writeAccountsDb(db);
+      jsonResponse(req, res, 200, {
+        ok: true,
+        otp_sent: true,
+        ...(EXPOSE_DEV_OTP ? { dev_otp: otpCode } : {}),
       }, { "Cache-Control": "no-store" });
     } catch (err) {
       jsonResponse(req, res, 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
@@ -1301,18 +1470,39 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(req, res, 403, { ok: false, error: `บัญชีนี้ถูกระงับการใช้งาน${acc.ban_reason ? " (" + acc.ban_reason + ")" : ""}` }, { "Cache-Control": "no-store" });
         return;
       }
+      if (acc.auth_provider === "password" && !acc.email_verified && acc.otp_deadline_at && Date.now() > Number(acc.otp_deadline_at)) {
+        jsonResponse(req, res, 403, {
+          ok: false,
+          require_email_verification: true,
+          error: "ครบกำหนด 3 วันแล้ว กรุณายืนยันอีเมลด้วยรหัส OTP ก่อนเข้าสู่ระบบต่อ",
+        }, { "Cache-Control": "no-store" });
+        return;
+      }
+      const sid = crypto.randomBytes(8).toString("hex");
+      acc.active_session_id = sid;
       acc.last_ip = clientIp;
       writeAccountsDb(db);
       const token = signToken({
         sub: key,
         id: acc.id,
         tv: Number(acc.token_version || 1),
+        sid,
         exp: Date.now() + 1000 * 60 * 60 * 24 * 30,
       });
       jsonResponse(req, res, 200, {
         ok: true,
         token,
-        account: { id: acc.id, username: acc.username, status: acc.status || "active", role: acc.role || "player", auth_provider: acc.auth_provider || "password", created_at: acc.created_at },
+        account: {
+          id: acc.id,
+          username: acc.username,
+          email: acc.email || "",
+          email_verified: Boolean(acc.email_verified),
+          otp_deadline_at: Number(acc.otp_deadline_at || 0),
+          status: acc.status || "active",
+          role: acc.role || "player",
+          auth_provider: acc.auth_provider || "password",
+          created_at: acc.created_at,
+        },
         characters: Array.isArray(acc.characters) ? acc.characters : [],
       }, { "Cache-Control": "no-store" });
     } catch (err) {
@@ -1400,11 +1590,8 @@ const server = http.createServer(async (req, res) => {
   // PLAYER LIVE SYNC / GM MAIL / COMMANDS / CHAT / REDEEM
   if (urlPath === "/api/player/sync" && req.method === "POST") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) {
-      jsonResponse(req, res, 401, { ok: false, kicked: true, error: "บัญชีถูกออกจากระบบหรือหมดอายุ" }, { "Cache-Control": "no-store" });
-      return;
-    }
+    const bearer = requireBearer(req, res, db, "บัญชีถูกออกจากระบบหรือหมดอายุ");
+    if (!bearer) return;
     const { acc } = bearer;
     const st = readServerState();
     if (st.maintenance && (acc.role || "player") !== "gm") {
@@ -1413,17 +1600,29 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const authState = await store.getCharacterState({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        defaults: {
+          name: String(body.character_name || acc.username || "ผู้กล้า").slice(0, 24),
+          classId: ALLOWED_HERO_CLASSES.has(String(body.hero_class || "").toLowerCase()) ? String(body.hero_class).toLowerCase() : "muaythai",
+          level: Math.min(60, Math.max(1, Math.trunc(Number(body.level || 1)))),
+        },
+      });
       acc.last_seen_at = new Date().toISOString();
       acc.last_ip = clientIp;
-      const liveLevel = Math.min(60, Math.max(1, Math.trunc(Number(body.level || 1))));
-      const liveGold = Math.min(999999999, Math.max(0, Math.trunc(Number(body.gold || 0))));
-      const liveDiamonds = Math.min(99999999, Math.max(0, Math.trunc(Number(body.diamonds || 0))));
+      const liveLevel = Math.min(60, Math.max(1, Math.trunc(Number(body.level || authState.character.level || 1))));
+      // Authoritative ledger values replace client-supplied gold/diamonds
+      const authGold = Math.max(0, Math.trunc(Number(authState.character.gold || 0)));
+      const authDiamonds = Math.max(0, Math.trunc(Number(authState.entitlement.diamonds || 0)));
       acc.live_state = {
         character_name: String(body.character_name || "").replace(/[\x00-\x1f\x7f<>]/g, "").slice(0, 24),
         hero_class: ALLOWED_HERO_CLASSES.has(String(body.hero_class || "").toLowerCase()) ? String(body.hero_class).toLowerCase() : "muaythai",
         level: liveLevel,
-        gold: liveGold,
-        diamonds: liveDiamonds,
+        gold: authGold,
+        diamonds: authDiamonds,
         zone: String(body.zone || "village").slice(0, 40),
         x: Number.isFinite(Number(body.x)) ? Number(body.x) : 0,
         z: Number.isFinite(Number(body.z)) ? Number(body.z) : 0,
@@ -1447,6 +1646,9 @@ const server = http.createServer(async (req, res) => {
         muted_until: Number(acc.mute_until || 0),
         maintenance: false,
         motd: st.motd,
+        gold: authGold,
+        diamonds: authDiamonds,
+        isVip: authState.isVip,
         rates: { exp_rate: st.exp_rate, drop_rate: st.drop_rate, event_name: st.event_name },
         broadcasts: newBroadcasts,
         pending_mail: pendingMail,
@@ -1460,8 +1662,8 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/player/mail/claim" && req.method === "POST") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" }); return; }
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
     try {
       const body = await readJsonBody(req);
       const mailId = String(body.mail_id || "").trim();
@@ -1480,8 +1682,8 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/player/command/ack" && req.method === "POST") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" }); return; }
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
     try {
       const body = await readJsonBody(req);
       const cmdId = String(body.command_id || "").trim();
@@ -1496,8 +1698,8 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/player/chat" && req.method === "POST") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่" }, { "Cache-Control": "no-store" }); return; }
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
     if (Number(bearer.acc.mute_until || 0) > Date.now()) {
       jsonResponse(req, res, 403, { ok: false, error: "บัญชีของคุณถูก GM ปิดแชทชั่วคราว" }, { "Cache-Control": "no-store" });
       return;
@@ -1527,8 +1729,8 @@ const server = http.createServer(async (req, res) => {
     const rl = checkRateLimit(`redeem:${clientIp}`, 10, 15 * 60_000);
     if (!rl.allowed) { sendRateLimited(req, res, rl.retryAfterSec, clientIp, "redeem"); return; }
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบบัญชีออนไลน์ก่อนใช้โค้ด" }, { "Cache-Control": "no-store" }); return; }
+    const bearer = requireBearer(req, res, db, "กรุณาเข้าสู่ระบบบัญชีออนไลน์ก่อนใช้โค้ด");
+    if (!bearer) return;
     try {
       const body = await readJsonBody(req);
       const code = String(body.code || "").trim().toUpperCase();
@@ -1798,11 +2000,655 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // CHARACTER CLOUD SLOTS & SERVER-AUTHORITATIVE ECONOMY ENDPOINTS
+  if (urlPath === "/api/economy/state" && req.method === "GET") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const { serverId, charId } = resolveEconomyIds(bearer, {}, fullUrl.searchParams);
+      const data = await store.getCharacterState({ accountKey: bearer.key, serverId, charId });
+      jsonResponse(req, res, 200, { ok: true, ...data }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/gather" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.gatherLifeSkill({ accountKey: bearer.key, serverId, charId, kind: body.kind });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/craft" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.craftRecipe({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        recipeId: String(body.recipe_id || body.recipeId || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/enhance" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.enhanceItem({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        useAntiBreak: Boolean(body.use_anti_break ?? body.useAntiBreak),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/polish" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.polishGrade({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/reroll" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const lockIndex = Number.isInteger(Number(body.lock_index ?? body.lockIndex))
+        ? Number(body.lock_index ?? body.lockIndex)
+        : (Array.isArray(body.locked_indices || body.lockedIndices) && (body.locked_indices || body.lockedIndices).length > 0
+            ? Number((body.locked_indices || body.lockedIndices)[0])
+            : -1);
+      const out = await store.rerollOptions({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        lockIndex,
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/npc-buy" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.npcBuy({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemId: String(body.item_id || body.item_key || body.itemKey || ""),
+        qty: Number(body.qty || 1),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/reset-build" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.resetBuild({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        useScroll: Boolean(body.use_scroll ?? body.useScroll),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/revive" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.reviveCharacter({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        mode: String(body.mode || "spot"),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/advance-class" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.advanceClass({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        faction: String(body.faction || "order"),
+        highClassId: String(body.high_class_id || body.highClassId || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/preset/save" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.savePreset({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        presetName: String(body.preset_name || body.preset_key || body.presetKey || "farm"),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/economy/event/claim" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.claimEvent({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        eventCode: String(body.event_code || body.eventCode || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/market/listings" && req.method === "GET") {
+    try {
+      const serverId = String(fullUrl.searchParams.get("server_id") || "sukhothai").toLowerCase();
+      const listings = await marketplace.searchListings({
+        serverId,
+        slot: String(fullUrl.searchParams.get("slot") || ""),
+        rarity: String(fullUrl.searchParams.get("rarity") || ""),
+        minPlus: Number(fullUrl.searchParams.get("min_plus") || 0),
+        q: String(fullUrl.searchParams.get("q") || ""),
+      });
+      jsonResponse(req, res, 200, { ok: true, listings }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/market/list" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await marketplace.listItem({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        priceGold: Number(body.price_gold ?? body.priceGold ?? 0),
+        accountMeta: { authProvider: bearer.acc.auth_provider || "password", emailVerified: Boolean(bearer.acc.email_verified) },
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/market/buy" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await marketplace.buyListing({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        listingId: String(body.listing_id || body.listingId || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/market/cancel" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await marketplace.cancelListing({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        listingId: String(body.listing_id || body.listingId || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/trade/create" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    const verified = (bearer.acc.auth_provider || "password") === "google" || Boolean(bearer.acc.email_verified);
+    if (!verified) {
+      jsonResponse(req, res, 403, { ok: false, error: "กรุณายืนยันบัญชี (Google OAuth หรือ Email OTP) ก่อนแลกเปลี่ยนโดยตรง", code: "verify_required" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await directTrade.createTrade({
+        serverId,
+        initiatorAccountKey: bearer.key,
+        initiatorCharId: String(body.initiator_char_id || body.initiatorCharId || charId),
+        partnerAccountKey: String(body.partner_account_key || body.partnerAccountKey || "").toLowerCase(),
+        partnerCharId: String(body.partner_char_id || body.partnerCharId || ""),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/trade/offer" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const out = await directTrade.setOffer({
+        accountKey: bearer.key,
+        tradeId: String(body.trade_id || body.tradeId || ""),
+        gold: Number(body.gold || 0),
+        itemUids: Array.isArray(body.item_uids || body.itemUids) ? (body.item_uids || body.itemUids) : [],
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/trade/lock" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const out = await directTrade.lockTrade({
+        accountKey: bearer.key,
+        tradeId: String(body.trade_id || body.tradeId || ""),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/trade/confirm" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const out = await directTrade.confirmTrade({
+        accountKey: bearer.key,
+        tradeId: String(body.trade_id || body.tradeId || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/trade/cancel" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const out = await directTrade.cancelTrade({
+        accountKey: bearer.key,
+        tradeId: String(body.trade_id || body.tradeId || ""),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/mailbox" && req.method === "GET") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const { charId } = resolveEconomyIds(bearer, {}, fullUrl.searchParams);
+      const mail = await store.listMail({ charId });
+      jsonResponse(req, res, 200, { ok: true, mail }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/mailbox/claim" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.claimMail({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        mailId: String(body.mail_id || body.mailId || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/codex" && req.method === "GET") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const { serverId } = resolveEconomyIds(bearer, {}, fullUrl.searchParams);
+      const entries = await store.listCodex({ accountKey: bearer.key, serverId });
+      jsonResponse(req, res, 200, { ok: true, entries }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/codex/kill" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId } = resolveEconomyIds(bearer, body);
+      const out = await store.recordCodexKill({
+        accountKey: bearer.key,
+        serverId,
+        monsterKind: String(body.monster_id || body.monsterKind || ""),
+        count: Number(body.count || 1),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/codex/donate" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.donateGearToCodex({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/stash" && req.method === "GET") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const { serverId } = resolveEconomyIds(bearer, {}, fullUrl.searchParams);
+      const items = await store.listStash({ accountKey: bearer.key, serverId });
+      jsonResponse(req, res, 200, { ok: true, items }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/stash/transfer" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.transferStash({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: String(body.item_uid || body.itemUid || ""),
+        action: String(body.direction || body.action || "deposit") === "withdraw" ? "withdraw" : "deposit",
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/shop/catalog" && req.method === "GET") {
+    jsonResponse(req, res, 200, { ok: true, items: diamondShop.listCatalog() }, { "Cache-Control": "no-store" });
+    return;
+  }
+
+  if (urlPath === "/api/shop/buy" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await diamondShop.buy({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        productId: String(body.product_id || body.productId || ""),
+        qty: Number(body.qty || 1),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/shop/redeem-vip" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await diamondShop.redeemVipTicket({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/tower/clear" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.clearTowerFloor({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        floor: Number(body.floor || 1),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/mentor/bind" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.bindMentor({
+        serverId,
+        mentorCharId: String(body.mentor_char_id || body.mentorCharId || ""),
+        discipleCharId: String(body.disciple_char_id || body.discipleCharId || charId),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/events/weekly" && req.method === "GET") {
+    jsonResponse(req, res, 200, { ok: true, weekly: getWeeklyEventState() }, { "Cache-Control": "no-store" });
+    return;
+  }
+
   // CHARACTER CLOUD SLOTS
   if (urlPath === "/api/characters" && req.method === "GET") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
     jsonResponse(req, res, 200, { ok: true, characters: Array.isArray(bearer.acc.characters) ? bearer.acc.characters : [] }, { "Cache-Control": "no-store" });
     return;
   }
@@ -1810,8 +2656,8 @@ const server = http.createServer(async (req, res) => {
   if (urlPath === "/api/characters" && req.method === "POST") {
     try {
       const db = readAccountsDb();
-      const bearer = getBearerAccount(req, db);
-      if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
+      const bearer = requireBearer(req, res, db);
+      if (!bearer) return;
       const { acc } = bearer;
       const body = await readJsonBody(req);
       const slotIdx = Number(body.slot_index);
@@ -1834,8 +2680,6 @@ const server = http.createServer(async (req, res) => {
       const serverId = ALLOWED_SERVER_IDS.has(serverIdRaw) ? serverIdRaw : "suwannaphum";
       const parsedLevel = Number(body.level);
       const level = Number.isFinite(parsedLevel) ? Math.min(60, Math.max(1, Math.trunc(parsedLevel))) : 1;
-      const parsedGold = Number(body.gold);
-      const gold = Number.isFinite(parsedGold) ? Math.min(999999999, Math.max(0, Math.trunc(parsedGold))) : 500;
       const isRealmScoped = serverId === "sukhothai" || serverId === "ayutthaya";
       if (!Array.isArray(acc.characters)) acc.characters = [];
       const sameSlot = (c) =>
@@ -1848,11 +2692,23 @@ const server = http.createServer(async (req, res) => {
         ? String(existingSlot.character_id)
         : (CHAR_ID_RE.test(rawCharId) ? rawCharId : crypto.randomBytes(16).toString("hex"));
 
+      // Server-authoritative gold: ignore body.gold / body.diamonds
+      const authState = await store.getCharacterState({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        defaults: { name: displayName, classId: heroClass, level },
+      });
+      const gold = Math.max(0, Math.trunc(Number(authState.character.gold || 0)));
+
       let payloadData = existingSlot?.payload || undefined;
       if (body.payload && typeof body.payload === "object") {
         const serialized = JSON.stringify(body.payload);
         if (serialized.length <= 20000) {
           payloadData = JSON.parse(serialized);
+          if (payloadData && typeof payloadData === "object") {
+            payloadData.gold = gold;
+          }
         }
       }
 
@@ -1880,8 +2736,8 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath.startsWith("/api/characters/") && req.method === "DELETE") {
     const db = readAccountsDb();
-    const bearer = getBearerAccount(req, db);
-    if (!bearer) { jsonResponse(req, res, 401, { ok: false, error: "กรุณาเข้าสู่ระบบใหม่อีกครั้ง" }, { "Cache-Control": "no-store" }); return; }
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
     const slotIdx = Number(urlPath.slice("/api/characters/".length));
     if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx > 3) {
       jsonResponse(req, res, 400, { ok: false, error: "ช่องตัวละครไม่ถูกต้อง" });
@@ -1958,11 +2814,43 @@ server.on("upgrade", (req, socket, head) => {
   socket.on("close", cleanup);
 });
 
-process.on("SIGINT", () => { realmSim.stop(); if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
-process.on("SIGTERM", () => { realmSim.stop(); if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM"); process.exit(0); });
+const start = () =>
+  new Promise((resolve) => {
+    startGodotServer();
+    server.listen(PORT, HOST, () => {
+      const addr = server.address();
+      const listenPort = typeof addr === "object" && addr ? addr.port : PORT;
+      console.log(`[gateway] Thai Legends Online GM & Auth Gateway listening on http://${HOST}:${listenPort}`);
+      console.log(`[gateway] Persistent Data Dir: ${DATA_DIR}`);
+      resolve({ port: listenPort, host: HOST });
+    });
+  });
 
-startGodotServer();
-server.listen(PORT, HOST, () => {
-  console.log(`[gateway] Thai Legends Online GM & Auth Gateway listening on http://${HOST}:${PORT}`);
-  console.log(`[gateway] Persistent Data Dir: ${DATA_DIR}`);
-});
+const stop = async () => {
+  realmSim.stop();
+  if (godotProc && !godotProc.killed) godotProc.kill("SIGTERM");
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(() => resolve()));
+  await store.close?.();
+};
+
+return {
+  server,
+  store,
+  marketplace,
+  directTrade,
+  diamondShop,
+  realmSim,
+  buildAdminSnapshot,
+  start,
+  stop,
+};
+}
+
+const isMainModule = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMainModule) {
+  const app = createGatewayApp();
+  process.on("SIGINT", async () => { await app.stop(); process.exit(0); });
+  process.on("SIGTERM", async () => { await app.stop(); process.exit(0); });
+  app.start();
+}

@@ -67,13 +67,26 @@ test("Realm WS supports hello/welcome, room overflow at 30, guest chat block, sp
   const port = server.address().port;
   const wsUrl = `ws://127.0.0.1:${port}/ws/realm`;
 
+  const openClients = [];
+  const openWs = async () => {
+    const c = await connectWs(wsUrl);
+    openClients.push(c);
+    return c;
+  };
+
   t.after(() => {
+    for (const c of openClients) {
+      try {
+        c.close();
+      } catch {}
+    }
     sim.stop();
+    server.closeAllConnections?.();
     server.close();
   });
 
   // 1. Hello -> welcome
-  const c1 = await connectWs(wsUrl);
+  const c1 = await openWs();
   c1.send({ type: "hello", name: "ผู้กล้า1", classId: "muaythai" });
   const w1 = await c1.nextMsg((m) => m.type === "welcome");
   assert.equal(w1.room, "บ้านศิลา");
@@ -91,12 +104,12 @@ test("Realm WS supports hello/welcome, room overflow at 30, guest chat block, sp
   assert.ok(meInSnap.x < 35, `Expected clamped speed step < 35m, got ${meInSnap.x}`);
 
   // 4. Logged-in user c2 near boar_0 + far c3 > 20m away
-  const c2 = await connectWs(wsUrl);
+  const c2 = await openWs();
   c2.send({ type: "hello", token: "valid-tok", name: "Alice", classId: "swordsman" });
   const w2 = await c2.nextMsg((m) => m.type === "welcome");
   assert.equal(w2.room, "บ้านศิลา");
 
-  const c3 = await connectWs(wsUrl);
+  const c3 = await openWs();
   c3.send({ type: "hello", name: "FarGuest", classId: "archer" });
   const w3 = await c3.nextMsg((m) => m.type === "welcome");
   c3.send({ type: "move", x: -30, z: -20, yaw: 0, anim: "idle" });
@@ -146,23 +159,21 @@ test("Realm WS supports hello/welcome, room overflow at 30, guest chat block, sp
   const joined = await c2.nextMsg((m) => m.type === "party_joined");
   assert.equal(joined.memberId, w1.id);
 
+  // Client-relayed WS trade_offer/trade_respond must be rejected in favor of server Escrow API
   c2.send({ type: "trade_offer", targetId: w1.id, gold: 120, item: null });
-  const offer = await c1.nextMsg((m) => m.type === "trade_offer");
-  assert.equal(offer.gold, 120);
-  c1.send({ type: "trade_respond", targetId: w2.id, tradeId: offer.tradeId, accept: true, gold: 120, item: null });
-  const trRes = await c2.nextMsg((m) => m.type === "trade_result");
-  assert.equal(trRes.accept, true);
+  const trErr = await c2.nextMsg((m) => m.type === "error");
+  assert.equal(trErr.code, "use_escrow_api");
 
   // 5. Fill room to 30 players and assert 31st lands in "บ้านศิลา 2"
   const extras = [c1, c2, c3];
   for (let i = 4; i <= 30; i += 1) {
-    const cx = await connectWs(wsUrl);
+    const cx = await openWs();
     cx.send({ type: "hello", name: `P${i}`, classId: "mage" });
     const wx = await cx.nextMsg((m) => m.type === "welcome");
     assert.equal(wx.room, "บ้านศิลา");
     extras.push(cx);
   }
-  const c31 = await connectWs(wsUrl);
+  const c31 = await openWs();
   c31.send({ type: "hello", name: "P31", classId: "archer" });
   const w31 = await c31.nextMsg((m) => m.type === "welcome");
   assert.equal(w31.room, "บ้านศิลา 2");

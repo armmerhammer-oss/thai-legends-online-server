@@ -5,7 +5,12 @@
   "type": "module",
   "main": "server_gateway.mjs",
   "scripts": {
-    "start": "node server_gateway.mjs"
+    "start": "node server_gateway.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "wipe:season1": "node db/wipe_season1.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
   },
   "engines": {
     "node": ">=20.0.0"

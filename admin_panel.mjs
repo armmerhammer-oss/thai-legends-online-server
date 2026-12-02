@@ -69,14 +69,31 @@ export function renderAdminDashboardHtml(csrfToken, snapshot) {
   const s = snapshot || {};
   const stats = s.stats || {};
   const srv = s.serverState || {};
+  const economy = s.economy || {};
   const accounts = Array.isArray(s.accounts) ? s.accounts : [];
   const onlinePlayers = accounts.filter((a) => a.online);
+  const pendingUserGm = accounts.filter((a) => /^usergm/i.test(a.username || "") && a.status === "pending");
   const giftCodes = Array.isArray(s.giftCodes) ? s.giftCodes : [];
   const broadcasts = Array.isArray(srv.broadcasts) ? srv.broadcasts : [];
   const chatLog = Array.isArray(srv.chat_log) ? srv.chat_log : [];
   const alerts = Array.isArray(srv.security_alerts) ? srv.security_alerts : [];
+  const priceAlerts = Array.isArray(economy.priceAlerts) ? economy.priceAlerts : [];
+  const ledgerByReason = economy.byReason || {};
   const ipBlacklist = Array.isArray(srv.ip_blacklist) ? srv.ip_blacklist : [];
   const auditEntries = Array.isArray(s.audit) ? s.audit : [];
+
+  const priceAlertRowsHtml = priceAlerts
+    .slice(0, 20)
+    .map(
+      (p) =>
+        `<tr><td>${escapeHtml(p.serverId || "-")}</td><td>${escapeHtml(p.accountKey || "-")}</td><td>${escapeHtml(p.templateId || "-")}</td><td>${Number(p.priceGold || 0).toLocaleString()}G (ค่ากลาง ${Number(p.medianGold ?? p.median7d ?? 0).toLocaleString()}G)</td></tr>`,
+    )
+    .join("");
+
+  const reasonRowsHtml = Object.entries(ledgerByReason)
+    .slice(0, 25)
+    .map(([reason, net]) => `<tr><td><code>${escapeHtml(reason)}</code></td><td>${Number(net || 0).toLocaleString()}G</td></tr>`)
+    .join("");
 
   const itemOptionsHtml = GM_ITEM_CATALOG.map(
     (it) => `<option value="${escapeHtml(it.id)}">[${escapeHtml(it.cat)}] ${escapeHtml(it.name)} (${escapeHtml(it.id)})</option>`
@@ -104,6 +121,7 @@ export function renderAdminDashboardHtml(csrfToken, snapshot) {
           ? `<span class="badge warn">รออนุมัติ</span>`
           : `<span class="badge bad">ถูกแบน${acc.ban_reason ? ": " + escapeHtml(acc.ban_reason) : ""}</span>`;
       const roleTag = acc.role === "gm" ? `<span class="badge gm">GM</span>` : `<span class="badge dim">Player</span>`;
+      const gmReqTag = /^usergm/i.test(acc.username || "") && status === "pending" ? ` <span class="badge warn">usergm รออนุมัติ</span>` : "";
       const muteTag = isMuted ? ` <span class="badge warn">Mute</span>` : "";
       const filterTokens = [
         acc.username,
@@ -121,8 +139,8 @@ export function renderAdminDashboardHtml(csrfToken, snapshot) {
         : `<div class="muted">ออฟไลน์</div><small class="muted">IP ล่าสุด: ${escapeHtml(acc.last_ip || "-")}</small>`;
       return `<tr class="acc-row" data-filter="${escapeHtml(filterTokens)}" data-status="${escapeHtml(status)}" data-online="${isOnline ? "1" : "0"}" data-muted="${isMuted ? "1" : "0"}" data-role="${escapeHtml(acc.role || "player")}">
         <td>
-          <b>${escapeHtml(acc.username)}</b> ${roleTag}${muteTag}<br>
-          <small class="muted">${escapeHtml(acc.auth_provider || "password")} · ${escapeHtml(acc.recovery_hint || "-")}</small>
+          <b>${escapeHtml(acc.username)}</b> ${roleTag}${gmReqTag}${muteTag}<br>
+          <small class="muted">${escapeHtml(acc.auth_provider || "password")} · ${escapeHtml(acc.email || acc.recovery_hint || "-")}${acc.email_verified ? " · ยืนยันแล้ว" : ""}</small>
         </td>
         <td>${liveSummary}</td>
         <td>${badge}</td>
@@ -319,9 +337,20 @@ export function renderAdminDashboardHtml(csrfToken, snapshot) {
     <div class="kpi-grid">
       <div class="kpi"><div class="kpi-lbl">ผู้เล่นออนไลน์ (Sync 3 นาทีล่าสุด)</div><div class="kpi-val">${onlinePlayers.length}</div></div>
       <div class="kpi"><div class="kpi-lbl">บัญชีทั้งหมด / ตัวละครทั้งหมด</div><div class="kpi-val">${accounts.length} / ${Number(stats.totalCharacters || 0)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">รออนุมัติ / ถูกแบน / ถูกใบ้</div><div class="kpi-val">${Number(stats.pendingCount || 0)} / ${Number(stats.bannedCount || 0)} / ${Number(stats.mutedCount || 0)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">เงินหมุนเวียนรวม (บาทสุวรรณ)</div><div class="kpi-val">${Number(stats.totalGold || 0).toLocaleString()}</div></div>
-      <div class="kpi"><div class="kpi-lbl">การแจ้งเตือนกันแฮก</div><div class="kpi-val">${alerts.length}</div></div>
+      <div class="kpi"><div class="kpi-lbl">รออนุมัติ / usergm รออนุมัติ</div><div class="kpi-val">${Number(stats.pendingCount || 0)} / ${pendingUserGm.length}</div></div>
+      <div class="kpi"><div class="kpi-lbl">ทองหมุนเวียน (Server Ledger)</div><div class="kpi-val">${Number(economy.circulatingGold ?? stats.totalGold ?? 0).toLocaleString()}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Faucet / Sink (Sink Ratio)</div><div class="kpi-val" style="font-size:18px">${Number(economy.totalFaucet || 0).toLocaleString()} / ${Number(economy.totalSink || 0).toLocaleString()} (${Number(economy.sinkRatio || 0).toFixed(2)}x)</div></div>
+      <div class="kpi"><div class="kpi-lbl">ตลาดกลาง / แจ้งเตือนราคาผิดปกติ</div><div class="kpi-val">${Number(economy.activeListings || 0)} / ${priceAlerts.length}</div></div>
+    </div>
+    <div class="grid2" style="margin-bottom:16px">
+      <div class="box">
+        <h3>การไหลเวียนทองแยกตามระบบ (Economy Ledger)</h3>
+        <div class="tbl-wrap"><table><thead><tr><th>เหตุผล (Reason)</th><th>ยอดสุทธิ</th></tr></thead><tbody>${reasonRowsHtml || '<tr><td colspan="2" class="muted">ยังไม่มีรายการธุรกรรม</td></tr>'}</tbody></table></div>
+      </div>
+      <div class="box">
+        <h3>แจ้งเตือนราคาตลาดผิดปกติ (&gt;5x / &lt;0.2x ค่ากลาง 7 วัน)</h3>
+        <div class="tbl-wrap"><table><thead><tr><th>เซิร์ฟ</th><th>บัญชี</th><th>ไอเทม</th><th>ราคา</th></tr></thead><tbody>${priceAlertRowsHtml || '<tr><td colspan="4" class="muted">ยังไม่พบราคาผิดปกติ</td></tr>'}</tbody></table></div>
+      </div>
     </div>
     <div class="grid2">
       <div class="box">
