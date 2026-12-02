@@ -275,6 +275,10 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
     hp: Math.round(Number(p.hp || 100)),
     maxHp: Math.round(Number(p.maxHp || 100)),
     duelOpponentId: p.duelOpponentId || "",
+    petId: p.petId || "",
+    petSummoned: Boolean(p.petSummoned),
+    mountId: p.mountId || "",
+    mounted: Boolean(p.mounted),
   });
 
   const serializeMonster = (m) => ({
@@ -489,6 +493,10 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         maxHp: 100,
         duelOpponentId: "",
         lastPvpHitAt: 0,
+        petId: "",
+        petSummoned: false,
+        mountId: "",
+        mounted: false,
         x: 0,
         z: 2.5,
         yaw: Math.PI,
@@ -588,6 +596,10 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         if (Number.isFinite(Number(msg.maxHp))) conn.maxHp = Math.max(50, Math.min(50000, Math.round(Number(msg.maxHp))));
         if (Number.isFinite(Number(msg.hp))) conn.hp = Math.max(1, Math.min(conn.maxHp, Math.round(Number(msg.hp))));
         else conn.hp = conn.maxHp;
+        if (typeof msg.petId === "string") conn.petId = sanitizeText(msg.petId, 28);
+        if (typeof msg.petSummoned === "boolean") conn.petSummoned = msg.petSummoned;
+        if (typeof msg.mountId === "string") conn.mountId = sanitizeText(msg.mountId, 28);
+        if (typeof msg.mounted === "boolean") conn.mounted = msg.mounted;
         conn.lastMoveAt = now;
 
         const grace = conn.accountKey ? reconnectGrace.get(conn.accountKey) : null;
@@ -744,6 +756,48 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
       if (type === "warp") {
         const targetMapId = String(msg.targetMapId || "");
         const mode = String(msg.mode || "portal");
+        const moveConnToRoom = (nextRoom, nx, nz) => {
+          if (conn.duelOpponentId) {
+            const opp = room.players.get(conn.duelOpponentId);
+            if (opp) {
+              opp.duelOpponentId = "";
+              opp.send({
+                type: "duel_end",
+                winnerId: opp.id,
+                winnerName: opp.name,
+                loserId: conn.id,
+                loserName: conn.name,
+                reason: "warp",
+              });
+            }
+            conn.duelOpponentId = "";
+          }
+          room.players.delete(conn.id);
+          broadcastRoom(room, { type: "leave", id: conn.id });
+          const rDist = Math.hypot(nx, nz);
+          if (rDist > WORLD_RADIUS_CAP && rDist > 0.001) {
+            nx = (nx / rDist) * WORLD_RADIUS_CAP;
+            nz = (nz / rDist) * WORLD_RADIUS_CAP;
+          }
+          conn.x = nx;
+          conn.z = nz;
+          conn.room = nextRoom;
+          nextRoom.players.set(conn.id, conn);
+          broadcastRoom(nextRoom, { type: "join", player: serializePlayer(conn) }, conn.id);
+          const nextPlayers = [];
+          for (const p of nextRoom.players.values()) nextPlayers.push(serializePlayer(p));
+          const nextMonsters = nextRoom.monsters.map(serializeMonster);
+          conn.send({
+            type: "warped",
+            mapId: nextRoom.mapId,
+            room: nextRoom.name,
+            x: conn.x,
+            z: conn.z,
+            players: nextPlayers,
+            monsters: nextMonsters,
+          });
+        };
+
         if (mode === "town_scroll") {
           if (now - conn.lastTownScrollAt < 60_000) {
             conn.send({ type: "error", code: "warp_cooldown", message: "ใบวาร์ปกลับเมืองติดคูลดาวน์ 60 วินาที" });
@@ -751,15 +805,18 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
           }
           conn.lastTownScrollAt = now;
           const townRoom = ensureRoomFor(room.serverId, "ban_sila_town", room.channelId);
-          room.players.delete(conn.id);
-          broadcastRoom(room, { type: "leave", id: conn.id });
-          conn.x = 0;
-          conn.z = 2.5;
-          conn.room = townRoom;
-          townRoom.players.set(conn.id, conn);
-          conn.send({ type: "warped", mapId: "ban_sila_town", x: conn.x, z: conn.z });
+          moveConnToRoom(townRoom, 0, 2.5);
           return;
         }
+
+        if (mode === "fast_travel" && Object.prototype.hasOwnProperty.call(MAP_MONSTER_SPAWNS, targetMapId)) {
+          const nextRoom = ensureRoomFor(room.serverId, targetMapId, room.channelId);
+          const sx = Number.isFinite(Number(msg.x)) ? Number(msg.x) : 0;
+          const sz = Number.isFinite(Number(msg.z)) ? Number(msg.z) : 2.5;
+          moveConnToRoom(nextRoom, sx, sz);
+          return;
+        }
+
         const portals = PORTAL_ANCHORS[room.mapId] || [];
         const matched = portals.find(
           (p) => p.targetMapId === targetMapId && Math.hypot(conn.x - p.x, conn.z - p.z) <= WARP_PORTAL_RADIUS,
@@ -769,13 +826,7 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
           return;
         }
         const nextRoom = ensureRoomFor(room.serverId, matched.targetMapId, room.channelId);
-        room.players.delete(conn.id);
-        broadcastRoom(room, { type: "leave", id: conn.id });
-        conn.x = matched.sx;
-        conn.z = matched.sz;
-        conn.room = nextRoom;
-        nextRoom.players.set(conn.id, conn);
-        conn.send({ type: "warped", mapId: matched.targetMapId, x: conn.x, z: conn.z });
+        moveConnToRoom(nextRoom, matched.sx, matched.sz);
         return;
       }
 
@@ -911,6 +962,10 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         if (Number.isFinite(Number(msg.hp))) {
           conn.hp = Math.max(1, Math.min(conn.maxHp, Math.round(Number(msg.hp))));
         }
+        if (typeof msg.petId === "string") conn.petId = sanitizeText(msg.petId, 28);
+        if (typeof msg.petSummoned === "boolean") conn.petSummoned = msg.petSummoned;
+        if (typeof msg.mountId === "string") conn.mountId = sanitizeText(msg.mountId, 28);
+        if (typeof msg.mounted === "boolean") conn.mounted = msg.mounted;
         return;
       }
 

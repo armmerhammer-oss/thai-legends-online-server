@@ -1068,9 +1068,10 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (urlPath === "/healthz" && req.method === "GET") {
+  if ((urlPath === "/healthz" || urlPath === "/health" || urlPath === "/api/health") && req.method === "GET") {
     jsonResponse(req, res, 200, {
       ok: true,
+      db: Boolean(DATABASE_URL),
       godotReady,
       wsPort: GODOT_WS_PORT,
       activeWsConnections: activeSockets,
@@ -2648,7 +2649,7 @@ const server = http.createServer(async (req, res) => {
 
   // ONLINE SHARED GUILDS
   if (urlPath === "/api/guild/list" && req.method === "GET") {
-    const srv = String(reqUrlObj.searchParams.get("server_id") || "sukhothai").trim().toLowerCase();
+    const srv = String(fullUrl.searchParams.get("server_id") || "sukhothai").trim().toLowerCase();
     jsonResponse(req, res, 200, { ok: true, guilds: store.listGuilds(srv) }, { "Cache-Control": "no-store" });
     return;
   }
