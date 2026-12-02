@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createPgLitePool } from "./pg_lite.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL_PATH = path.join(__dirname, "schema.sql");
@@ -179,22 +180,29 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
   }
 
   let pgPool = null;
+  let pgReady = false;
   let pgInitPromise = null;
   if (databaseUrl) {
     pgInitPromise = (async () => {
       try {
-        const pg = await import("pg");
-        const Pool = pg.default?.Pool || pg.Pool;
-        pgPool = new Pool({ connectionString: databaseUrl });
+        try {
+          const pg = await import("pg");
+          const Pool = pg.default?.Pool || pg.Pool;
+          pgPool = new Pool({ connectionString: databaseUrl });
+        } catch {
+          pgPool = createPgLitePool(databaseUrl);
+        }
         const schemaSql = fs.readFileSync(SCHEMA_SQL_PATH, "utf8");
         await pgPool.query(schemaSql);
         const snapRes = await pgPool.query(`SELECT value_json FROM kv_snapshots WHERE snap_key = 'economy_state'`);
         if (snapRes.rows?.[0]?.value_json && Object.keys(state.characters).length === 0) {
           state = { ...defaultState(), ...snapRes.rows[0].value_json };
         }
+        pgReady = true;
       } catch (err) {
         console.warn(`[economy-store] Postgres init skipped/fallback: ${err.message}`);
         pgPool = null;
+        pgReady = false;
       }
     })();
   }
@@ -1026,6 +1034,15 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         }
         return { ok: true };
       });
+    },
+
+    isDbReady() {
+      return Boolean(pgPool && pgReady);
+    },
+
+    async waitForDbInit() {
+      if (pgInitPromise) await pgInitPromise;
+      return Boolean(pgPool && pgReady);
     },
   };
 }

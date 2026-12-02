@@ -172,11 +172,57 @@ function createRoomMonsters(mapId = "ban_sila_town") {
       packLinkRadius: st.packLinkRadius,
       moveSpeed: st.moveSpeed,
       isBoss: st.isBoss,
+      bossPhase: 1,
       dead: false,
       respawnAt: 0,
       dmgByConn: Object.create(null),
     };
   });
+}
+
+const SKILL_COOLDOWN_MS = {
+  0: 140,
+  1: 1100,
+  2: 2100,
+  3: 3100,
+  4: 4400,
+};
+
+export function computeServerHitDamage(conn, requestedDmg, skillSlotRaw, now = Date.now()) {
+  const slot = Math.max(0, Math.min(4, Math.trunc(Number(skillSlotRaw) || 0)));
+  const cooldownMs = SKILL_COOLDOWN_MS[slot] ?? 140;
+  if (!conn.skillLastCastAt) conn.skillLastCastAt = Object.create(null);
+  const prevAt = Number(conn.skillLastCastAt[slot] || 0);
+  const delta = now - prevAt;
+  const inAoeBurstWindow = prevAt > 0 && delta >= 0 && delta <= 180;
+  if (prevAt > 0 && !inAoeBurstWindow && delta < cooldownMs) {
+    return { accepted: false, damage: 0, slot };
+  }
+  if (!inAoeBurstWindow) {
+    conn.skillLastCastAt[slot] = now;
+  }
+  const lvl = Math.max(1, Math.min(120, Math.round(Number(conn.level) || 1)));
+  const slotMult = slot >= 3 ? 2.4 : slot >= 1 ? 1.8 : 1.35;
+  const levelCap = Math.min(HIT_DAMAGE_CAP, Math.round((260 + lvl * 85) * slotMult));
+  const damage = Math.max(1, Math.min(levelCap, Math.round(Number(requestedDmg) || 0)));
+  return { accepted: true, damage, slot };
+}
+
+export function rollServerLoot(monster, isMvp = false, rng = Math.random) {
+  if (!monster?.isBoss) {
+    return {
+      bonusStones: rng() < 0.08 ? 1 : 0,
+      bonusOptionStones: 0,
+      bonusAntiBreak: 0,
+    };
+  }
+  const phase = Number(monster.bossPhase || 1);
+  const isWorldBoss = monster.kind === "yaksha_overlord" || monster.kind === "demon_buffalo";
+  return {
+    bonusStones: (phase >= 3 ? 2 : 1) + (isMvp ? 1 : 0),
+    bonusOptionStones: isWorldBoss ? 1 : rng() < 0.5 ? 1 : 0,
+    bonusAntiBreak: phase >= 3 ? 1 : isMvp && rng() < 0.5 ? 1 : 0,
+  };
 }
 
 function sanitizeText(raw, maxLen) {
@@ -200,7 +246,7 @@ const CANONICAL_BOSSES = [
   { mapId: "himmapan_temple", monsterId: "boss_yaksha_overlord", kind: "yaksha_overlord" },
 ];
 
-export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
+export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
   const rooms = new Map();
   const activeAccountConns = new Map();
   const reconnectGrace = new Map();
@@ -290,6 +336,7 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
     z: Number(m.z.toFixed(2)),
     yaw: Number(m.yaw.toFixed(2)),
     state: m.state,
+    bossPhase: Number(m.bossPhase || 1),
   });
 
   const stepMonsterAi = (room, m, dt) => {
@@ -442,6 +489,7 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
           m.z = m.homeZ;
           m.yaw = 0;
           m.state = "idle";
+          m.bossPhase = 1;
           m.aggroAlerted = false;
           m.targetId = null;
           m.hasWanderTarget = false;
@@ -507,6 +555,7 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         stallTitle: "",
         hitWindowStart: Date.now(),
         hitCountInWindow: 0,
+        skillLastCastAt: Object.create(null),
       };
     },
 
@@ -684,12 +733,33 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         const dist = Math.hypot(conn.x - monster.x, conn.z - monster.z);
         if (dist > HIT_RANGE_CAP) return;
 
-        const cappedDmg = Math.max(1, Math.min(HIT_DAMAGE_CAP, Math.round(Number(msg.dmg) || 0)));
-        const applied = Math.min(monster.hp, cappedDmg);
+        const hitCheck = computeServerHitDamage(conn, msg.dmg, msg.skillSlot, now);
+        if (!hitCheck.accepted) return;
+        const applied = Math.min(monster.hp, hitCheck.damage);
         monster.hp = Math.max(0, monster.hp - applied);
         monster.aggroAlerted = true;
         monster.targetId = conn.id;
         monster.dmgByConn[conn.id] = (monster.dmgByConn[conn.id] || 0) + applied;
+
+        if (monster.isBoss && monster.hp > 0) {
+          const hpPct = monster.hp / Math.max(1, monster.maxHp);
+          const curPhase = Number(monster.bossPhase || 1);
+          const nextPhase = hpPct <= 0.3 ? Math.max(curPhase, 3) : hpPct <= 0.65 ? Math.max(curPhase, 2) : curPhase;
+          if (nextPhase > curPhase) {
+            monster.bossPhase = nextPhase;
+            const bossTitle = BOSS_LABELS[monster.kind] || monster.kind;
+            broadcastRoom(room, {
+              type: "boss_phase",
+              monsterId: monster.id,
+              phase: nextPhase,
+              labelTh:
+                nextPhase >= 3
+                  ? `⚡ ${bossTitle} เข้าสู่เฟส 3 (คลั่งสุดขีด!)`
+                  : `🔥 ${bossTitle} เข้าสู่เฟส 2!`,
+              hpPct: Number(hpPct.toFixed(3)),
+            });
+          }
+        }
 
         if (monster.aggroType === "pack_link" && monster.packLinkRadius > 0) {
           for (const ally of room.monsters) {
@@ -738,13 +808,16 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
             const sameParty = Boolean(conn.partyId && other.partyId === conn.partyId && pDist <= PARTY_LOOT_RADIUS);
             const qualifies = sameParty || (monster.isBoss ? dealtPct >= 0.02 || other.id === conn.id : pDist <= LOOT_RADIUS);
             if (qualifies) {
+              const isMvp = other.id === mvpId;
+              const lootRoll = rollServerLoot(monster, isMvp);
               other.send({
                 type: "loot",
                 monsterId: monster.id,
                 gold: monster.gold,
                 exp: Math.round(monster.exp * (sameParty ? partyExpMult : 1)),
-                isMvp: other.id === mvpId,
+                isMvp,
                 partyBonusPct: sameParty ? Math.round((partyExpMult - 1) * 100) : 0,
+                ...lootRoll,
               });
             }
           }

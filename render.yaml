@@ -1,3 +1,9 @@
+databases:
+  - name: thai-legends-db
+    plan: free
+    databaseName: thai_legends_db
+    user: thai_legends_db_user
+
 services:
   - type: web
     name: thai-legends-online-server
@@ -14,7 +20,9 @@ services:
       - key: DATA_DIR
         value: /var/data/tlo-data
       - key: DATABASE_URL
-        sync: false
+        fromDatabase:
+          name: thai-legends-db
+          property: connectionString
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: GOOGLE_CLIENT_SECRET

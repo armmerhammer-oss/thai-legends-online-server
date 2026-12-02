@@ -1071,7 +1071,8 @@ const server = http.createServer(async (req, res) => {
   if ((urlPath === "/healthz" || urlPath === "/health" || urlPath === "/api/health") && req.method === "GET") {
     jsonResponse(req, res, 200, {
       ok: true,
-      db: Boolean(DATABASE_URL),
+      db: Boolean(store.isDbReady?.()),
+      dbConfigured: Boolean(DATABASE_URL),
       godotReady,
       wsPort: GODOT_WS_PORT,
       activeWsConnections: activeSockets,
@@ -2861,7 +2862,7 @@ const server = http.createServer(async (req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
-const realmSim = createRealmSim({ verifyToken, readAccountsDb });
+const realmSim = createRealmSim({ verifyToken, readAccountsDb, store });
 
 server.on("upgrade", (req, socket, head) => {
   const reqUrl = String(req.url || "/");
