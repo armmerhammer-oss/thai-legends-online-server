@@ -18,11 +18,13 @@ const VALID_ANIMS = new Set([
 const ROOM_MAX_PLAYERS = 30;
 const MAX_SPEED_PER_SEC = 1.6 * 7.8 * 2.4;
 const HIT_RANGE_CAP = 16;
-const HIT_DAMAGE_CAP = 400;
+const HIT_DAMAGE_CAP = 4500;
 const HITS_PER_SEC_CAP = 6;
 const LOOT_RADIUS = 20;
+const PARTY_LOOT_RADIUS = 42;
 const WORLD_RADIUS_CAP = 75;
 const WARP_PORTAL_RADIUS = 4.5;
+const LEASH_HOME_DIST = 26;
 
 const PORTAL_ANCHORS = {
   ban_sila_town: [
@@ -68,28 +70,113 @@ export function getWeeklyEventState(nowMs = Date.now()) {
   };
 }
 
-const MONSTER_TEMPLATES = [
-  { id: "boar_0", kind: "wild_boar", x: 21, z: 5, maxHp: 135, gold: 28, exp: 38, respawnSec: 8.5 },
-  { id: "boar_1", kind: "wild_boar", x: 25, z: -4, maxHp: 135, gold: 28, exp: 38, respawnSec: 8.5 },
-  { id: "boar_2", kind: "wild_boar", x: 29, z: 9, maxHp: 135, gold: 28, exp: 38, respawnSec: 8.5 },
-  { id: "boar_3", kind: "wild_boar", x: 22, z: 16, maxHp: 135, gold: 28, exp: 38, respawnSec: 8.5 },
-  { id: "boar_4", kind: "wild_boar", x: 33, z: 2, maxHp: 135, gold: 28, exp: 38, respawnSec: 8.5 },
-  { id: "yaksha_0", kind: "forest_yaksha", x: 34, z: -10, maxHp: 260, gold: 55, exp: 74, respawnSec: 11.0 },
-  { id: "yaksha_1", kind: "forest_yaksha", x: 39, z: -3, maxHp: 260, gold: 55, exp: 74, respawnSec: 11.0 },
-  { id: "yaksha_2", kind: "forest_yaksha", x: 36, z: 12, maxHp: 260, gold: 55, exp: 74, respawnSec: 11.0 },
-  { id: "boss_demon_buffalo", kind: "demon_buffalo", x: 27, z: -28, maxHp: 1150, gold: 260, exp: 360, respawnSec: 22.0 },
-  { id: "boss_yaksha_overlord", kind: "yaksha_overlord", x: -32, z: -26, maxHp: 2600, gold: 780, exp: 1850, respawnSec: 30.0 },
-];
+const MONSTER_STATS = {
+  wild_boar: { maxHp: 180, gold: 14, exp: 45, respawnSec: 7.0, aggroType: "passive", aggroRange: 8.5, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
+  bamboo_monkey: { maxHp: 360, gold: 24, exp: 92, respawnSec: 8.0, aggroType: "passive", aggroRange: 8.5, packLinkRadius: 0, moveSpeed: 4.8, isBoss: false },
+  forest_viper: { maxHp: 640, gold: 38, exp: 165, respawnSec: 8.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.9, isBoss: false },
+  iron_boar: { maxHp: 980, gold: 52, exp: 250, respawnSec: 9.5, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  mini_golden_boar: { maxHp: 4200, gold: 220, exp: 880, respawnSec: 300, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  mist_wraith: { maxHp: 1280, gold: 68, exp: 340, respawnSec: 9.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.5, isBoss: false },
+  forest_yaksha: { maxHp: 1850, gold: 95, exp: 490, respawnSec: 10.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  silver_fang_fiend: { maxHp: 2750, gold: 135, exp: 720, respawnSec: 10.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 5.0, isBoss: false },
+  swamp_naga_spawn: { maxHp: 3800, gold: 175, exp: 980, respawnSec: 11.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  demon_buffalo: { maxHp: 24000, gold: 1200, exp: 4800, respawnSec: 900, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  crimson_yaksha: { maxHp: 5400, gold: 240, exp: 1450, respawnSec: 11.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  shadow_kinnaree: { maxHp: 7100, gold: 310, exp: 1950, respawnSec: 11.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.8, isBoss: false },
+  temple_guardian: { maxHp: 9500, gold: 390, exp: 2600, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
+  mini_naga_matriarch: { maxHp: 28000, gold: 1800, exp: 7200, respawnSec: 600, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  yaksha_overlord: { maxHp: 68000, gold: 4200, exp: 18500, respawnSec: 1800, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+};
 
-function createRoomMonsters(mapId = "legacy") {
-  return MONSTER_TEMPLATES.map((t) => ({
-    ...t,
-    hp: t.maxHp,
-    dead: false,
-    respawnAt: 0,
-    isBoss: t.kind === "demon_buffalo" || t.kind === "yaksha_overlord",
-    dmgByConn: Object.create(null),
-  }));
+const MAP_MONSTER_SPAWNS = {
+  ban_sila_town: [],
+  bamboo_forest: [
+    { id: "boar_0", kind: "wild_boar", x: -12, z: 4 },
+    { id: "boar_1", kind: "wild_boar", x: -6, z: -8 },
+    { id: "boar_2", kind: "wild_boar", x: 2, z: 12 },
+    { id: "boar_3", kind: "wild_boar", x: 8, z: -4 },
+    { id: "boar_4", kind: "wild_boar", x: -16, z: -14 },
+    { id: "monkey_0", kind: "bamboo_monkey", x: 10, z: 14 },
+    { id: "monkey_1", kind: "bamboo_monkey", x: 18, z: 4 },
+    { id: "viper_0", kind: "forest_viper", x: 14, z: -15 },
+    { id: "viper_1", kind: "forest_viper", x: 22, z: 16 },
+    { id: "iron_boar_0", kind: "iron_boar", x: 24, z: -6 },
+    { id: "iron_boar_1", kind: "iron_boar", x: 28, z: 10 },
+    { id: "iron_boar_2", kind: "iron_boar", x: 20, z: -18 },
+    { id: "mini_golden_boar_0", kind: "mini_golden_boar", x: 32, z: -18 },
+  ],
+  mist_valley: [
+    { id: "mist_wraith_0", kind: "mist_wraith", x: -14, z: -6 },
+    { id: "mist_wraith_1", kind: "mist_wraith", x: -8, z: 14 },
+    { id: "mist_wraith_2", kind: "mist_wraith", x: 0, z: -12 },
+    { id: "yaksha_0", kind: "forest_yaksha", x: 6, z: 8 },
+    { id: "yaksha_1", kind: "forest_yaksha", x: 12, z: -6 },
+    { id: "yaksha_2", kind: "forest_yaksha", x: 18, z: 14 },
+    { id: "silver_fang_0", kind: "silver_fang_fiend", x: 16, z: -16 },
+    { id: "silver_fang_1", kind: "silver_fang_fiend", x: 24, z: 6 },
+    { id: "swamp_naga_0", kind: "swamp_naga_spawn", x: -4, z: 24 },
+    { id: "swamp_naga_1", kind: "swamp_naga_spawn", x: 8, z: 26 },
+    { id: "mini_naga_matriarch_0", kind: "mini_naga_matriarch", x: 4, z: 32 },
+    { id: "boss_demon_buffalo", kind: "demon_buffalo", x: 24, z: -24 },
+  ],
+  himmapan_temple: [
+    { id: "crimson_yaksha_0", kind: "crimson_yaksha", x: -16, z: 10 },
+    { id: "crimson_yaksha_1", kind: "crimson_yaksha", x: 16, z: 10 },
+    { id: "crimson_yaksha_2", kind: "crimson_yaksha", x: 0, z: 12 },
+    { id: "shadow_kinnaree_0", kind: "shadow_kinnaree", x: -22, z: -6 },
+    { id: "shadow_kinnaree_1", kind: "shadow_kinnaree", x: 22, z: -6 },
+    { id: "temple_guardian_0", kind: "temple_guardian", x: -12, z: -14 },
+    { id: "temple_guardian_1", kind: "temple_guardian", x: 12, z: -14 },
+    { id: "boss_yaksha_overlord", kind: "yaksha_overlord", x: 0, z: -26 },
+  ],
+  faction_warground: [
+    { id: "war_yaksha_0", kind: "crimson_yaksha", x: -14, z: -6 },
+    { id: "war_yaksha_1", kind: "crimson_yaksha", x: 14, z: -6 },
+    { id: "war_guardian_0", kind: "temple_guardian", x: 0, z: -18 },
+  ],
+  himmapan_tower: [
+    { id: "tower_fiend_0", kind: "silver_fang_fiend", x: -9, z: 4 },
+    { id: "tower_fiend_1", kind: "silver_fang_fiend", x: 9, z: 4 },
+    { id: "tower_guardian_0", kind: "temple_guardian", x: -8, z: -8 },
+    { id: "tower_guardian_1", kind: "temple_guardian", x: 8, z: -8 },
+    { id: "tower_floor_boss", kind: "mini_naga_matriarch", x: 0, z: -18 },
+  ],
+};
+
+function createRoomMonsters(mapId = "ban_sila_town") {
+  const spawns = MAP_MONSTER_SPAWNS[mapId] || [];
+  return spawns.map((s) => {
+    const st = MONSTER_STATS[s.kind] || MONSTER_STATS.wild_boar;
+    return {
+      id: s.id,
+      kind: s.kind,
+      homeX: s.x,
+      homeZ: s.z,
+      x: s.x,
+      z: s.z,
+      yaw: 0,
+      state: "idle",
+      aggroAlerted: false,
+      targetId: null,
+      wanderTimer: 1.5 + Math.random() * 3.0,
+      wanderX: s.x,
+      wanderZ: s.z,
+      hasWanderTarget: false,
+      maxHp: st.maxHp,
+      hp: st.maxHp,
+      gold: st.gold,
+      exp: st.exp,
+      respawnSec: st.respawnSec,
+      aggroType: st.aggroType,
+      aggroRange: st.aggroRange,
+      packLinkRadius: st.packLinkRadius,
+      moveSpeed: st.moveSpeed,
+      isBoss: st.isBoss,
+      dead: false,
+      respawnAt: 0,
+      dmgByConn: Object.create(null),
+    };
+  });
 }
 
 function sanitizeText(raw, maxLen) {
@@ -103,8 +190,22 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
   const rooms = new Map();
   const activeAccountConns = new Map();
   const reconnectGrace = new Map();
+  const parties = new Map();
   let nextPlayerSeq = 1;
+  let nextPartySeq = 1;
   let tick = 0;
+
+  const leaveCurrentParty = (conn) => {
+    if (!conn.partyId) return;
+    const members = parties.get(conn.partyId);
+    if (members) {
+      members.delete(conn.id);
+      if (members.size <= 1) {
+        parties.delete(conn.partyId);
+      }
+    }
+    conn.partyId = null;
+  };
 
   const ensureRoomFor = (serverId = "", mapId = "", channelId = "") => {
     if (!mapId) {
@@ -158,10 +259,110 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
 
   const serializeMonster = (m) => ({
     id: m.id,
-    hp: m.hp,
+    hp: Math.round(m.hp),
     maxHp: m.maxHp,
     dead: m.dead,
+    x: Number(m.x.toFixed(2)),
+    z: Number(m.z.toFixed(2)),
+    yaw: Number(m.yaw.toFixed(2)),
+    state: m.state,
   });
+
+  const stepMonsterAi = (room, m, dt) => {
+    let target = null;
+    const distHome = Math.hypot(m.x - m.homeX, m.z - m.homeZ);
+
+    if (m.aggroAlerted && m.targetId) {
+      const cand = room.players.get(m.targetId);
+      if (cand && Math.hypot(cand.x - m.x, cand.z - m.z) <= m.aggroRange + 4 && distHome < LEASH_HOME_DIST) {
+        target = cand;
+      }
+    }
+    if (!target && m.aggroType !== "passive" && distHome < LEASH_HOME_DIST) {
+      let bestDist = m.aggroRange;
+      for (const p of room.players.values()) {
+        const d = Math.hypot(p.x - m.x, p.z - m.z);
+        if (d < bestDist) {
+          bestDist = d;
+          target = p;
+        }
+      }
+      if (target) {
+        m.aggroAlerted = true;
+        m.targetId = target.id;
+      }
+    }
+
+    if (target && distHome < LEASH_HOME_DIST) {
+      m.hasWanderTarget = false;
+      const dx = target.x - m.x;
+      const dz = target.z - m.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 0.01) {
+        m.yaw = Math.atan2(dx, dz);
+      }
+      if (dist > 2.2) {
+        const step = Math.min(dist - 2.0, m.moveSpeed * dt);
+        m.x += (dx / dist) * step;
+        m.z += (dz / dist) * step;
+        m.state = "pursue";
+      } else {
+        m.state = "idle";
+      }
+      return;
+    }
+
+    m.aggroAlerted = false;
+    m.targetId = null;
+    if (distHome > 1.2) {
+      m.hasWanderTarget = false;
+      const hx = m.homeX - m.x;
+      const hz = m.homeZ - m.z;
+      const hd = Math.hypot(hx, hz);
+      if (hd > 0.1) {
+        m.yaw = Math.atan2(hx, hz);
+        const step = Math.min(hd, m.moveSpeed * 0.85 * dt);
+        m.x += (hx / hd) * step;
+        m.z += (hz / hd) * step;
+        m.state = "reposition";
+      }
+      if (m.hp < m.maxHp) {
+        m.hp = Math.min(m.maxHp, m.hp + m.maxHp * 0.35 * dt);
+      }
+      if (Math.hypot(m.x - m.homeX, m.z - m.homeZ) <= 1.3) {
+        m.hp = m.maxHp;
+      }
+      return;
+    }
+
+    m.hp = m.maxHp;
+    m.wanderTimer -= dt;
+    if (!m.hasWanderTarget && m.wanderTimer <= 0) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = 1.4 + Math.random() * 2.1;
+      m.wanderX = m.homeX + Math.cos(ang) * rad;
+      m.wanderZ = m.homeZ + Math.sin(ang) * rad;
+      m.hasWanderTarget = true;
+    }
+    if (m.hasWanderTarget) {
+      const wx = m.wanderX - m.x;
+      const wz = m.wanderZ - m.z;
+      const wd = Math.hypot(wx, wz);
+      if (wd <= 0.35) {
+        m.hasWanderTarget = false;
+        m.wanderTimer = 3.2 + Math.random() * 3.8;
+        m.state = "idle";
+      } else {
+        m.yaw = Math.atan2(wx, wz);
+        const step = Math.min(wd, m.moveSpeed * 0.4 * dt);
+        m.x += (wx / wd) * step;
+        m.z += (wz / wd) * step;
+        m.state = "reposition";
+      }
+    } else {
+      m.state = "idle";
+    }
+  };
 
   const broadcastRoom = (room, payload, excludeId = null) => {
     for (const other of room.players.values()) {
@@ -173,12 +374,22 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
   const interval = setInterval(() => {
     tick += 1;
     const now = Date.now();
+    const dt = 0.1;
     for (const room of rooms.values()) {
       if (room.players.size === 0) continue;
       for (const m of room.monsters) {
         if (m.dead && now >= m.respawnAt) {
           m.dead = false;
           m.hp = m.maxHp;
+          m.x = m.homeX;
+          m.z = m.homeZ;
+          m.yaw = 0;
+          m.state = "idle";
+          m.aggroAlerted = false;
+          m.targetId = null;
+          m.hasWanderTarget = false;
+        } else if (!m.dead) {
+          stepMonsterAi(room, m, dt);
         }
       }
       const players = [];
@@ -198,6 +409,7 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         close,
         joined: false,
         room: null,
+        partyId: null,
         accountKey: null,
         name: "ผู้กล้าบ้านศิลา",
         classId: "muaythai",
@@ -215,7 +427,9 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
     },
 
     detach(conn) {
-      if (!conn || !conn.room) return;
+      if (!conn) return;
+      leaveCurrentParty(conn);
+      if (!conn.room) return;
       const room = conn.room;
       if (conn.accountKey) {
         if (activeAccountConns.get(conn.accountKey) === conn) {
@@ -363,7 +577,23 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         const cappedDmg = Math.max(1, Math.min(HIT_DAMAGE_CAP, Math.round(Number(msg.dmg) || 0)));
         const applied = Math.min(monster.hp, cappedDmg);
         monster.hp = Math.max(0, monster.hp - applied);
+        monster.aggroAlerted = true;
+        monster.targetId = conn.id;
         monster.dmgByConn[conn.id] = (monster.dmgByConn[conn.id] || 0) + applied;
+
+        if (monster.aggroType === "pack_link" && monster.packLinkRadius > 0) {
+          for (const ally of room.monsters) {
+            if (ally === monster || ally.dead) continue;
+            if (
+              ally.kind === monster.kind &&
+              Math.hypot(ally.x - monster.x, ally.z - monster.z) <= monster.packLinkRadius
+            ) {
+              ally.aggroAlerted = true;
+              ally.targetId = conn.id;
+            }
+          }
+        }
+
         if (monster.hp <= 0) {
           monster.dead = true;
           monster.respawnAt = now + monster.respawnSec * 1000;
@@ -375,17 +605,36 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
               mvpId = cid;
             }
           }
+
+          let partyInRoomCount = 1;
+          if (conn.partyId) {
+            const pSet = parties.get(conn.partyId);
+            if (pSet) {
+              let cnt = 0;
+              for (const pid of pSet) {
+                const mem = room.players.get(pid);
+                if (mem && Math.hypot(mem.x - monster.x, mem.z - monster.z) <= PARTY_LOOT_RADIUS) {
+                  cnt += 1;
+                }
+              }
+              partyInRoomCount = Math.max(1, cnt);
+            }
+          }
+          const partyExpMult = 1 + Math.min(0.45, (partyInRoomCount - 1) * 0.15);
+
           for (const other of room.players.values()) {
             const pDist = Math.hypot(other.x - monster.x, other.z - monster.z);
             const dealtPct = (monster.dmgByConn[other.id] || 0) / Math.max(1, monster.maxHp);
-            const qualifies = monster.isBoss ? dealtPct >= 0.02 || other.id === conn.id : pDist <= LOOT_RADIUS;
+            const sameParty = Boolean(conn.partyId && other.partyId === conn.partyId && pDist <= PARTY_LOOT_RADIUS);
+            const qualifies = sameParty || (monster.isBoss ? dealtPct >= 0.02 || other.id === conn.id : pDist <= LOOT_RADIUS);
             if (qualifies) {
               other.send({
                 type: "loot",
                 monsterId: monster.id,
                 gold: monster.gold,
-                exp: monster.exp,
+                exp: Math.round(monster.exp * (sameParty ? partyExpMult : 1)),
                 isMvp: other.id === mvpId,
+                partyBonusPct: sameParty ? Math.round((partyExpMult - 1) * 100) : 0,
               });
             }
           }
@@ -505,6 +754,17 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
       if (type === "party_accept") {
         const leader = room.players.get(String(msg.leaderId || ""));
         if (!leader || leader.id === conn.id) return;
+        const partyId = leader.partyId || `party_${nextPartySeq++}`;
+        leader.partyId = partyId;
+        leaveCurrentParty(conn);
+        conn.partyId = partyId;
+        let pSet = parties.get(partyId);
+        if (!pSet) {
+          pSet = new Set();
+          parties.set(partyId, pSet);
+        }
+        pSet.add(leader.id);
+        pSet.add(conn.id);
         const joinedPayload = {
           type: "party_joined",
           leaderId: leader.id,
@@ -520,6 +780,7 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
       }
 
       if (type === "party_leave") {
+        leaveCurrentParty(conn);
         broadcastRoom(room, { type: "party_leave", memberId: conn.id, memberName: conn.name });
         return;
       }
