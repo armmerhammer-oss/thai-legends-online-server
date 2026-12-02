@@ -181,3 +181,46 @@ test("Realm WS supports hello/welcome, room overflow at 30, guest chat block, sp
 
   for (const c of extras) c.close();
 });
+
+test("Realm WS blocks pvp_hit inside town and field safe zones", async (t) => {
+  const sim = createRealmSim({
+    verifyToken: () => null,
+    readAccountsDb: () => ({ accounts: {} }),
+  });
+  const server = http.createServer();
+  server.on("upgrade", (req, socket, head) => {
+    if (String(req.url || "").startsWith("/ws/realm")) {
+      handleRealmUpgrade(req, socket, head, sim);
+    }
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const wsUrl = `ws://127.0.0.1:${port}/ws/realm`;
+  const p1 = await connectWs(wsUrl);
+  const p2 = await connectWs(wsUrl);
+  t.after(() => {
+    try { p1.close(); p2.close(); } catch {}
+    sim.stop();
+    server.closeAllConnections?.();
+    server.close();
+  });
+
+  p1.send({ type: "hello", name: "SafeTester1", classId: "muaythai" });
+  const w1 = await p1.nextMsg((m) => m.type === "welcome");
+  p2.send({ type: "hello", name: "SafeTester2", classId: "swordsman" });
+  const w2 = await p2.nextMsg((m) => m.type === "welcome");
+
+  p1.send({ type: "duel_request", targetId: w2.id });
+  const inv = await p2.nextMsg((m) => m.type === "duel_invite");
+  assert.equal(inv.fromId, w1.id);
+  p2.send({ type: "duel_respond", fromId: w1.id, accept: true });
+  await p1.nextMsg((m) => m.type === "duel_start");
+
+  let gotSafeDmg = false;
+  p2.ws.addEventListener("message", (ev) => {
+    if (JSON.parse(String(ev.data)).type === "pvp_damage") gotSafeDmg = true;
+  });
+  p1.send({ type: "pvp_hit", targetId: w2.id, dmg: 150, isCrit: false });
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(gotSafeDmg, false);
+});

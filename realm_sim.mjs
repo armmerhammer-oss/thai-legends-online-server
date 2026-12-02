@@ -26,6 +26,25 @@ const WORLD_RADIUS_CAP = 75;
 const WARP_PORTAL_RADIUS = 4.5;
 const LEASH_HOME_DIST = 26;
 
+const MAP_SAFE_ZONES = {
+  ban_sila_town: [{ x: 0, z: 0, radius: 999 }],
+  bamboo_forest: [{ x: -32, z: 0, radius: 9.5 }],
+  mist_valley: [{ x: -32, z: 4, radius: 9.5 }],
+  himmapan_temple: [{ x: 0, z: 32, radius: 9.5 }],
+  faction_warground: [{ x: 0, z: 30, radius: 9.5 }],
+  naga_cavern: [{ x: 0, z: 30, radius: 9.5 }],
+  ayothaya_citadel: [{ x: 0, z: 34, radius: 9.5 }],
+};
+
+function isPosInSafeZone(mapId, x, z) {
+  const zones = MAP_SAFE_ZONES[mapId];
+  if (!zones) return false;
+  for (const sz of zones) {
+    if (Math.hypot(x - sz.x, z - sz.z) <= sz.radius) return true;
+  }
+  return false;
+}
+
 const PORTAL_ANCHORS = {
   ban_sila_town: [
     { targetMapId: "bamboo_forest", x: 18, z: 2, sx: -32, sz: 0 },
@@ -1392,6 +1411,12 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
         conn.lastPvpHitAt = now;
         const target = room.players.get(String(msg.targetId || ""));
         if (!target || target === conn) return;
+        if (
+          isPosInSafeZone(room.mapId, conn.x, conn.z) ||
+          isPosInSafeZone(room.mapId, target.x, target.z)
+        ) {
+          return;
+        }
         const isDuel = conn.duelOpponentId === target.id && target.duelOpponentId === conn.id;
         const isFactionWar =
           room.mapId === "faction_warground" &&

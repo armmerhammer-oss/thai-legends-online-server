@@ -2531,8 +2531,30 @@ const server = http.createServer(async (req, res) => {
     if (!bearer) return;
     try {
       const { serverId } = resolveEconomyIds(bearer, {}, fullUrl.searchParams);
-      const items = await store.listStash({ accountKey: bearer.key, serverId });
-      jsonResponse(req, res, 200, { ok: true, items }, { "Cache-Control": "no-store" });
+      const summary = await store.getStashSummary({ accountKey: bearer.key, serverId });
+      jsonResponse(req, res, 200, { ok: true, ...summary }, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/stash/gold" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.transferStashGold({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        amount: Number(body.amount || 0),
+        action: String(body.direction || body.action || "deposit") === "withdraw" ? "withdraw" : "deposit",
+        idempotencyKey: req.headers["idempotency-key"] ? String(req.headers["idempotency-key"]) : undefined,
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
     } catch (err) {
       jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
     }

@@ -83,6 +83,7 @@ function defaultState() {
     entitlements: Object.create(null),
     characters: Object.create(null),
     items: Object.create(null),
+    stashGold: Object.create(null),
     listings: [],
     auctions: [],
     trades: Object.create(null),
@@ -836,8 +837,24 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
       );
     },
 
+    async getStashSummary({ accountKey, serverId = "sukhothai" }) {
+      const k = entKey(accountKey, serverId);
+      const ent = state.entitlements[k];
+      const vip = Boolean(ent && Number(ent.vipExpiresAt || 0) > Date.now());
+      const items = Object.values(state.items).filter(
+        (i) => i.ownerAccountKey === accountKey && i.serverId === serverId && i.state === "stash",
+      );
+      return {
+        items,
+        sharedGold: Math.max(0, Math.trunc(Number((state.stashGold && state.stashGold[k]) || 0))),
+        maxSlots: vip ? 60 : 24,
+        isVip: vip,
+      };
+    },
+
     async transferStash({ accountKey, serverId = "sukhothai", charId, itemUid, action = "deposit" }) {
-      return withTransaction(({ ensureChar }) => {
+      return withTransaction(({ ensureEnt, ensureChar, isVip }) => {
+        const ent = ensureEnt(accountKey, serverId);
         const ch = ensureChar(accountKey, serverId, charId);
         const it = state.items[itemUid];
         if (!it || it.ownerAccountKey !== accountKey || it.serverId !== serverId || it.state === "destroyed") {
@@ -845,6 +862,11 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         }
         if (action === "deposit") {
           if (it.state !== "bag") throw createError(400, "ต้องถอดอุปกรณ์ลงกระเป๋าก่อนฝากคลัง");
+          const maxSlots = isVip(ent) ? 60 : 24;
+          const curCount = Object.values(state.items).filter(
+            (i) => i.ownerAccountKey === accountKey && i.serverId === serverId && i.state === "stash",
+          ).length;
+          if (curCount >= maxSlots) throw createError(400, `คลังกลางเต็มแล้ว (${curCount}/${maxSlots} ช่อง)`);
           it.state = "stash";
         } else {
           if (it.state !== "stash") throw createError(400, "ไอเทมไม่อยู่ในคลังกลาง");
@@ -853,6 +875,29 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         }
         return { ok: true, item: it };
       });
+    },
+
+    async transferStashGold({ accountKey, serverId = "sukhothai", charId, amount, action = "deposit", idempotencyKey }) {
+      return withTransaction(({ ensureChar, appendLedger }) => {
+        const ch = ensureChar(accountKey, serverId, charId);
+        const clean = Math.max(0, Math.trunc(Number(amount || 0)));
+        if (clean <= 0) throw createError(400, "กรุณาระบุจำนวนทองที่มากกว่า 0");
+        if (!state.stashGold) state.stashGold = Object.create(null);
+        const k = entKey(accountKey, serverId);
+        const curStash = Math.max(0, Math.trunc(Number(state.stashGold[k] || 0)));
+        if (action === "deposit") {
+          if (ch.gold < clean) throw createError(400, "ทองในตัวไม่เพียงพอ");
+          ch.gold -= clean;
+          state.stashGold[k] = curStash + clean;
+          appendLedger({ idempotencyKey, serverId, accountKey, charId: ch.charId, reasonCode: "stash_gold_deposit", deltaGold: -clean, balanceAfterGold: ch.gold });
+        } else {
+          if (curStash < clean) throw createError(400, "ทองในคลังกลางไม่เพียงพอ");
+          state.stashGold[k] = curStash - clean;
+          ch.gold += clean;
+          appendLedger({ idempotencyKey, serverId, accountKey, charId: ch.charId, reasonCode: "stash_gold_withdraw", deltaGold: clean, balanceAfterGold: ch.gold });
+        }
+        return { ok: true, sharedGold: state.stashGold[k], charGold: ch.gold };
+      }, { idempotencyKey });
     },
 
     async clearTowerFloor({ accountKey, serverId = "sukhothai", charId, floor, idempotencyKey }) {

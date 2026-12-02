@@ -444,4 +444,21 @@ test("Direct Trade 5% tax & cancel rollback, +6 Enhance break vs Anti-Break, Cod
   const resetRes = await api("/api/economy/reset-build", { method: "POST", token: uA.json.token, body: { server_id: "sukhothai", char_id: cA } });
   assert.equal(resetRes.status, 200);
   assert.equal(resetRes.json.gold, goldBeforeReset - 25000);
+
+  // Shared Stash Gold Vault & Dynamic Free(24) vs VIP(60) Stash Slot Cap
+  chAState.gold = 2000;
+  const depGold = await api("/api/stash/gold", { method: "POST", token: uA.json.token, body: { server_id: "sukhothai", char_id: cA, amount: 500, direction: "deposit" } });
+  assert.equal(depGold.status, 200);
+  assert.equal(depGold.json.sharedGold, 500);
+  assert.equal(depGold.json.charGold, 1500);
+
+  const stashGet1 = await api("/api/stash?server_id=sukhothai", { token: uA.json.token });
+  assert.equal(stashGet1.status, 200);
+  assert.equal(stashGet1.json.sharedGold, 500);
+  assert.equal(stashGet1.json.maxSlots, 24);
+
+  const wdGold = await api("/api/stash/gold", { method: "POST", token: uA.json.token, body: { server_id: "sukhothai", char_id: cA, amount: 200, direction: "withdraw" } });
+  assert.equal(wdGold.status, 200);
+  assert.equal(wdGold.json.sharedGold, 300);
+  assert.equal(wdGold.json.charGold, 1700);
 });
