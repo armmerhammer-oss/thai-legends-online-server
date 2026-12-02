@@ -1036,6 +1036,129 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
       });
     },
 
+    async creditCombatReward({
+      accountKey,
+      serverId = "sukhothai",
+      charId,
+      gold = 0,
+      exp = 0,
+      bonusStones = 0,
+      bonusOptionStones = 0,
+      bonusAntiBreak = 0,
+      monsterId = "",
+      idempotencyKey = "",
+    }) {
+      if (!accountKey || !charId) return null;
+      return withTransaction(
+        ({ ensureChar, appendLedger }) => {
+          const ch = ensureChar(accountKey, serverId, charId);
+          const goldAdd = Math.max(0, Math.round(Number(gold) || 0));
+          const expAdd = Math.max(0, Math.round(Number(exp) || 0));
+          const stonesAdd = Math.max(0, Math.trunc(Number(bonusStones) || 0));
+          const optAdd = Math.max(0, Math.trunc(Number(bonusOptionStones) || 0));
+          const antiAdd = Math.max(0, Math.trunc(Number(bonusAntiBreak) || 0));
+
+          ch.gold = Math.max(0, Number(ch.gold || 0) + goldAdd);
+          ch.exp = Math.max(0, Number(ch.exp || 0) + expAdd);
+          let leveledUp = false;
+          while (ch.level < 120) {
+            const need = Math.round(120 * Math.pow(Math.max(1, ch.level), 1.38));
+            if (ch.exp < need) break;
+            ch.exp -= need;
+            ch.level += 1;
+            ch.statPoints = Number(ch.statPoints || 0) + 5;
+            ch.akomPoints = Number(ch.akomPoints || 0) + 2;
+            leveledUp = true;
+          }
+          if (!ch.consumables) ch.consumables = {};
+          if (stonesAdd > 0) ch.consumables.enhanceStones = Number(ch.consumables.enhanceStones || 0) + stonesAdd;
+          if (optAdd > 0) ch.consumables.optionStones = Number(ch.consumables.optionStones || 0) + optAdd;
+          if (antiAdd > 0) ch.consumables.antiBreakTalismans = Number(ch.consumables.antiBreakTalismans || 0) + antiAdd;
+
+          appendLedger({
+            idempotencyKey,
+            serverId,
+            accountKey,
+            charId: ch.charId,
+            reasonCode: "combat_loot",
+            deltaGold: goldAdd,
+            deltaDiamonds: 0,
+            balanceAfterGold: ch.gold,
+            meta: { monsterId, expAdd, stonesAdd, optAdd, antiAdd },
+          });
+
+          if (pgPool && pgReady) {
+            void pgPool
+              .query(
+                `UPDATE characters
+                 SET level = $2, exp = $3, gold = $4, stat_points = $5, akom_points = $6, consumables_json = $7::jsonb, updated_at = NOW()
+                 WHERE char_id = $1`,
+                [
+                  ch.charId,
+                  ch.level,
+                  ch.exp,
+                  ch.gold,
+                  ch.statPoints,
+                  ch.akomPoints,
+                  JSON.stringify(ch.consumables),
+                ],
+              )
+              .catch(() => {});
+          }
+
+          return {
+            ok: true,
+            level: ch.level,
+            exp: ch.exp,
+            gold: ch.gold,
+            leveledUp,
+            consumables: ch.consumables,
+          };
+        },
+        { idempotencyKey },
+      );
+    },
+
+    async creditPaymentTopup({
+      accountKey,
+      serverId = "sukhothai",
+      diamonds = 0,
+      provider = "promptpay",
+      externalTxnId = "",
+      amountThb = 0,
+    }) {
+      if (!accountKey) throw createError(400, "ต้องระบุ accountKey");
+      if (!externalTxnId) throw createError(400, "ต้องระบุ externalTxnId");
+      const add = Math.max(1, Math.min(100000, Math.trunc(Number(diamonds) || 0)));
+      const idempotencyKey = `pay_${String(provider)}_${String(externalTxnId)}`;
+      return withTransaction(
+        ({ ensureEnt, appendLedger }) => {
+          const ent = ensureEnt(accountKey, serverId);
+          ent.diamonds = Math.max(0, Number(ent.diamonds || 0) + add);
+          appendLedger({
+            idempotencyKey,
+            serverId,
+            accountKey,
+            charId: "",
+            reasonCode: `payment_topup_${String(provider)}`,
+            deltaGold: 0,
+            deltaDiamonds: add,
+            balanceAfterGold: 0,
+            meta: { amountThb: Number(amountThb || 0), externalTxnId },
+          });
+          return {
+            ok: true,
+            accountKey,
+            serverId,
+            diamonds: ent.diamonds,
+            credited: add,
+            externalTxnId,
+          };
+        },
+        { idempotencyKey },
+      );
+    },
+
     isDbReady() {
       return Boolean(pgPool && pgReady);
     },

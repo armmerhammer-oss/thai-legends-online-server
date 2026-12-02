@@ -32,6 +32,7 @@ const ENABLE_GAME_SPAWN = (options.spawnGodot ?? process.env.SPAWN_GODOT_SERVER)
 const GOOGLE_CLIENT_ID = String(options.googleClientId ?? process.env.GOOGLE_CLIENT_ID ?? "").trim();
 const GOOGLE_CLIENT_SECRET = String(options.googleClientSecret ?? process.env.GOOGLE_CLIENT_SECRET ?? "").trim();
 const EMAIL_PROVIDER_KEY = String(options.emailProviderKey ?? process.env.EMAIL_PROVIDER_KEY ?? "").trim();
+const PAYMENT_WEBHOOK_SECRET = String(options.paymentWebhookSecret ?? process.env.PAYMENT_WEBHOOK_SECRET ?? "").trim();
 const APP_ENV = String(options.appEnv ?? process.env.APP_ENV ?? process.env.NODE_ENV ?? "development").trim().toLowerCase();
 const EXPOSE_DEV_OTP = Boolean(options.exposeTestOtp) || (!EMAIL_PROVIDER_KEY && APP_ENV !== "production");
 const REQUIRE_ADMIN_APPROVAL_ENV = process.env.REQUIRE_ADMIN_APPROVAL === "1";
@@ -1073,6 +1074,9 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       db: Boolean(store.isDbReady?.()),
       dbConfigured: Boolean(DATABASE_URL),
+      oauthConfigured: Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
+      emailConfigured: Boolean(EMAIL_PROVIDER_KEY),
+      paymentWebhookConfigured: Boolean(PAYMENT_WEBHOOK_SECRET),
       godotReady,
       wsPort: GODOT_WS_PORT,
       activeWsConnections: activeSockets,
@@ -2645,6 +2649,67 @@ const server = http.createServer(async (req, res) => {
 
   if (urlPath === "/api/events/weekly" && req.method === "GET") {
     jsonResponse(req, res, 200, { ok: true, weekly: getWeeklyEventState() }, { "Cache-Control": "no-store" });
+    return;
+  }
+
+  if (urlPath === "/api/siege/status" && req.method === "GET") {
+    jsonResponse(req, res, 200, { ok: true, siege: realmSim.getSiegeState() }, { "Cache-Control": "no-store" });
+    return;
+  }
+
+  if (urlPath === "/api/payments/packages" && req.method === "GET") {
+    jsonResponse(
+      req,
+      res,
+      200,
+      {
+        ok: true,
+        packages: [
+          { id: "gem_99", priceThb: 99, diamonds: 120, bonusLabel: "เริ่มต้น +20%" },
+          { id: "gem_299", priceThb: 299, diamonds: 380, bonusLabel: "นิยม +27%" },
+          { id: "gem_599", priceThb: 599, diamonds: 820, bonusLabel: "คุ้มค่า +37%" },
+          { id: "gem_1490", priceThb: 1490, diamonds: 2200, bonusLabel: "แพ็ก VIP +48%" },
+          { id: "gem_2990", priceThb: 2990, diamonds: 4800, bonusLabel: "มหาจักรพรรดิ +60%" },
+        ],
+      },
+      { "Cache-Control": "no-store" },
+    );
+    return;
+  }
+
+  if (urlPath === "/api/payments/webhook" && req.method === "POST") {
+    if (!PAYMENT_WEBHOOK_SECRET) {
+      jsonResponse(req, res, 503, { ok: false, error: "PAYMENT_WEBHOOK_SECRET not configured" }, { "Cache-Control": "no-store" });
+      return;
+    }
+    try {
+      const rawBody = await readRawBody(req);
+      const sigHeader = String(req.headers["x-tlo-signature"] || req.headers["stripe-signature"] || "").trim();
+      let candidateHex = sigHeader.replace(/^sha256=/i, "");
+      if (sigHeader.includes("v1=")) {
+        const m = /v1=([a-f0-9]{64})/i.exec(sigHeader);
+        if (m) candidateHex = m[1];
+      }
+      const expectedHex = crypto.createHmac("sha256", PAYMENT_WEBHOOK_SECRET).update(rawBody).digest("hex");
+      const candBuf = Buffer.from(candidateHex, "hex");
+      const expBuf = Buffer.from(expectedHex, "hex");
+      if (candBuf.length !== expBuf.length || !crypto.timingSafeEqual(candBuf, expBuf)) {
+        jsonResponse(req, res, 401, { ok: false, error: "Invalid webhook signature" }, { "Cache-Control": "no-store" });
+        return;
+      }
+      const payload = JSON.parse(rawBody || "{}");
+      const out = await store.creditPaymentTopup({
+        accountKey: String(payload.accountKey || payload.account_key || "").toLowerCase(),
+        serverId: String(payload.serverId || payload.server_id || "sukhothai").toLowerCase(),
+        diamonds: Number(payload.diamonds || 0),
+        provider: String(payload.provider || "promptpay"),
+        externalTxnId: String(payload.externalTxnId || payload.txnId || payload.id || ""),
+        amountThb: Number(payload.amountThb || payload.amount_thb || 0),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
     return;
   }
 

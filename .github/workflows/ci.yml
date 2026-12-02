@@ -1,0 +1,19 @@
+name: Backend CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --check server_gateway.mjs
+      - run: node --check realm_sim.mjs
+      - run: node --check db/economy_store.mjs
+      - run: node --check db/pg_lite.mjs

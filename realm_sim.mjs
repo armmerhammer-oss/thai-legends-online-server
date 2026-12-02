@@ -33,6 +33,8 @@ const PORTAL_ANCHORS = {
     { targetMapId: "himmapan_temple", x: -15, z: -14, sx: 0, sz: 32 },
     { targetMapId: "faction_warground", x: -10, z: 15, sx: 0, sz: 30 },
     { targetMapId: "himmapan_tower", x: -18, z: -2, sx: 0, sz: 20 },
+    { targetMapId: "naga_cavern", x: 6, z: -20, sx: 0, sz: 30 },
+    { targetMapId: "ayothaya_citadel", x: -6, z: 20, sx: 0, sz: 34 },
   ],
   bamboo_forest: [
     { targetMapId: "ban_sila_town", x: -40, z: 0, sx: 14, sz: 2 },
@@ -47,12 +49,24 @@ const PORTAL_ANCHORS = {
     { targetMapId: "mist_valley", x: -10, z: 40, sx: 30, sz: -4 },
     { targetMapId: "ban_sila_town", x: 10, z: 40, sx: -12, sz: -10 },
     { targetMapId: "faction_warground", x: 34, z: 8, sx: 0, sz: 30 },
+    { targetMapId: "naga_cavern", x: 0, z: -38, sx: 0, sz: 30 },
   ],
   faction_warground: [
     { targetMapId: "ban_sila_town", x: 0, z: 38, sx: -8, sz: 10 },
     { targetMapId: "himmapan_temple", x: -32, z: 0, sx: 28, sz: 8 },
+    { targetMapId: "ayothaya_citadel", x: 32, z: 0, sx: 0, sz: 34 },
   ],
   himmapan_tower: [{ targetMapId: "ban_sila_town", x: 0, z: 27, sx: -14, sz: -2 }],
+  naga_cavern: [
+    { targetMapId: "himmapan_temple", x: 0, z: 36, sx: 0, sz: -28 },
+    { targetMapId: "ban_sila_town", x: -18, z: 32, sx: 6, sz: -14 },
+    { targetMapId: "ayothaya_citadel", x: 0, z: -36, sx: 0, sz: 34 },
+  ],
+  ayothaya_citadel: [
+    { targetMapId: "naga_cavern", x: 0, z: 40, sx: 0, sz: -28 },
+    { targetMapId: "ban_sila_town", x: -16, z: 36, sx: -6, sz: 14 },
+  ],
+  party_raid: [{ targetMapId: "ban_sila_town", x: 0, z: 26, sx: 0, sz: 2.5 }],
 };
 
 export function getWeeklyEventState(nowMs = Date.now()) {
@@ -86,6 +100,12 @@ const MONSTER_STATS = {
   temple_guardian: { maxHp: 9500, gold: 390, exp: 2600, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
   mini_naga_matriarch: { maxHp: 28000, gold: 1800, exp: 7200, respawnSec: 600, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
   yaksha_overlord: { maxHp: 68000, gold: 4200, exp: 18500, respawnSec: 1800, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  cavern_naga_lancer: { maxHp: 13500, gold: 520, exp: 3800, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 12.0, packLinkRadius: 0, moveSpeed: 4.9, isBoss: false },
+  abyssal_serpent: { maxHp: 18500, gold: 680, exp: 5200, respawnSec: 13.0, aggroType: "pack_link", aggroRange: 12.0, packLinkRadius: 16.5, moveSpeed: 5.0, isBoss: false },
+  naga_emperor: { maxHp: 96000, gold: 6500, exp: 28000, respawnSec: 1800, aggroType: "aggressive", aggroRange: 16.0, packLinkRadius: 0, moveSpeed: 4.6, isBoss: true },
+  citadel_warlord: { maxHp: 26000, gold: 920, exp: 7600, respawnSec: 14.0, aggroType: "aggressive", aggroRange: 12.5, packLinkRadius: 0, moveSpeed: 4.6, isBoss: false },
+  royal_golem: { maxHp: 34000, gold: 1250, exp: 10200, respawnSec: 15.0, aggroType: "aggressive", aggroRange: 12.5, packLinkRadius: 0, moveSpeed: 4.0, isBoss: false },
+  ayothaya_sovereign: { maxHp: 145000, gold: 11000, exp: 45000, respawnSec: 2400, aggroType: "aggressive", aggroRange: 16.0, packLinkRadius: 0, moveSpeed: 4.7, isBoss: true },
 };
 
 const MAP_MONSTER_SPAWNS = {
@@ -140,6 +160,26 @@ const MAP_MONSTER_SPAWNS = {
     { id: "tower_guardian_0", kind: "temple_guardian", x: -8, z: -8 },
     { id: "tower_guardian_1", kind: "temple_guardian", x: 8, z: -8 },
     { id: "tower_floor_boss", kind: "mini_naga_matriarch", x: 0, z: -18 },
+  ],
+  naga_cavern: [
+    { id: "cavern_lancer_0", kind: "cavern_naga_lancer", x: -14, z: 8 },
+    { id: "cavern_lancer_1", kind: "cavern_naga_lancer", x: 14, z: 8 },
+    { id: "cavern_serpent_0", kind: "abyssal_serpent", x: -12, z: -10 },
+    { id: "cavern_serpent_1", kind: "abyssal_serpent", x: 12, z: -10 },
+    { id: "boss_naga_emperor", kind: "naga_emperor", x: 0, z: -26 },
+  ],
+  ayothaya_citadel: [
+    { id: "citadel_warlord_0", kind: "citadel_warlord", x: -15, z: 6 },
+    { id: "citadel_warlord_1", kind: "citadel_warlord", x: 15, z: 6 },
+    { id: "citadel_golem_0", kind: "royal_golem", x: -10, z: -10 },
+    { id: "citadel_golem_1", kind: "royal_golem", x: 10, z: -10 },
+    { id: "boss_ayothaya_sovereign", kind: "ayothaya_sovereign", x: 0, z: -28 },
+  ],
+  party_raid: [
+    { id: "raid_serpent_0", kind: "abyssal_serpent", x: -10, z: 4 },
+    { id: "raid_serpent_1", kind: "abyssal_serpent", x: 10, z: 4 },
+    { id: "raid_boss_naga", kind: "naga_emperor", x: -8, z: -14 },
+    { id: "raid_boss_sovereign", kind: "ayothaya_sovereign", x: 8, z: -18 },
   ],
 };
 
@@ -238,12 +278,16 @@ const BOSS_LABELS = {
   mini_naga_matriarch: "นางพญานาคินี (Mini Boss)",
   demon_buffalo: "อสูรกระบือเหล็ก (World Boss)",
   yaksha_overlord: "ท้าวเวสสุวรรณยักษ์ (World Boss)",
+  naga_emperor: "พญานาคราชจักรพรรดิ (Lv.58 Boss)",
+  ayothaya_sovereign: "จอมทัพสุวรรณภูมิ (Lv.78 MVP)",
 };
 const CANONICAL_BOSSES = [
   { mapId: "bamboo_forest", monsterId: "mini_golden_boar_0", kind: "mini_golden_boar" },
   { mapId: "mist_valley", monsterId: "mini_naga_matriarch_0", kind: "mini_naga_matriarch" },
   { mapId: "mist_valley", monsterId: "boss_demon_buffalo", kind: "demon_buffalo" },
   { mapId: "himmapan_temple", monsterId: "boss_yaksha_overlord", kind: "yaksha_overlord" },
+  { mapId: "naga_cavern", monsterId: "boss_naga_emperor", kind: "naga_emperor" },
+  { mapId: "ayothaya_citadel", monsterId: "boss_ayothaya_sovereign", kind: "ayothaya_sovereign" },
 ];
 
 export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
@@ -252,9 +296,69 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
   const reconnectGrace = new Map();
   const parties = new Map();
   const factionWarScore = { order: 0, chaos: 0 };
+  const guildSiege = {
+    holderGuild: "",
+    capturingGuild: "",
+    captureProgress: 0,
+    scores: Object.create(null),
+    roundEndsAt: Date.now() + 600_000,
+  };
   let nextPlayerSeq = 1;
   let nextPartySeq = 1;
   let tick = 0;
+
+  const getSiegeState = () => ({
+    holderGuild: guildSiege.holderGuild,
+    capturingGuild: guildSiege.capturingGuild,
+    captureProgress: guildSiege.captureProgress,
+    scores: { ...guildSiege.scores },
+    roundEndsAt: guildSiege.roundEndsAt,
+  });
+
+  const movePlayerToRoom = (playerConn, nextRoom, nx, nz) => {
+    const oldRoom = playerConn.room;
+    if (oldRoom) {
+      if (playerConn.duelOpponentId) {
+        const opp = oldRoom.players.get(playerConn.duelOpponentId);
+        if (opp) {
+          opp.duelOpponentId = "";
+          opp.send({
+            type: "duel_end",
+            winnerId: opp.id,
+            winnerName: opp.name,
+            loserId: playerConn.id,
+            loserName: playerConn.name,
+            reason: "warp",
+          });
+        }
+        playerConn.duelOpponentId = "";
+      }
+      oldRoom.players.delete(playerConn.id);
+      broadcastRoom(oldRoom, { type: "leave", id: playerConn.id });
+    }
+    const rDist = Math.hypot(nx, nz);
+    if (rDist > WORLD_RADIUS_CAP && rDist > 0.001) {
+      nx = (nx / rDist) * WORLD_RADIUS_CAP;
+      nz = (nz / rDist) * WORLD_RADIUS_CAP;
+    }
+    playerConn.x = nx;
+    playerConn.z = nz;
+    playerConn.room = nextRoom;
+    nextRoom.players.set(playerConn.id, playerConn);
+    broadcastRoom(nextRoom, { type: "join", player: serializePlayer(playerConn) }, playerConn.id);
+    const nextPlayers = [];
+    for (const p of nextRoom.players.values()) nextPlayers.push(serializePlayer(p));
+    const nextMonsters = nextRoom.monsters.map(serializeMonster);
+    playerConn.send({
+      type: "warped",
+      mapId: nextRoom.mapId,
+      room: nextRoom.name,
+      x: playerConn.x,
+      z: playerConn.z,
+      players: nextPlayers,
+      monsters: nextMonsters,
+    });
+  };
 
   const leaveCurrentParty = (conn) => {
     if (!conn.partyId) return;
@@ -552,6 +656,9 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
         lastMoveAt: Date.now(),
         lastTownScrollAt: 0,
         lastMegaphoneAt: 0,
+        lastSiegePulseAt: 0,
+        charId: "",
+        guildName: "",
         stallTitle: "",
         hitWindowStart: Date.now(),
         hitCountInWindow: 0,
@@ -649,6 +756,8 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
         if (typeof msg.petSummoned === "boolean") conn.petSummoned = msg.petSummoned;
         if (typeof msg.mountId === "string") conn.mountId = sanitizeText(msg.mountId, 28);
         if (typeof msg.mounted === "boolean") conn.mounted = msg.mounted;
+        if (typeof msg.charId === "string") conn.charId = sanitizeText(msg.charId, 64);
+        if (typeof msg.guildName === "string") conn.guildName = sanitizeText(msg.guildName, 24);
         conn.lastMoveAt = now;
 
         const grace = conn.accountKey ? reconnectGrace.get(conn.accountKey) : null;
@@ -810,11 +919,28 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
             if (qualifies) {
               const isMvp = other.id === mvpId;
               const lootRoll = rollServerLoot(monster, isMvp);
+              const expGrant = Math.round(monster.exp * (sameParty ? partyExpMult : 1));
+              if (other.accountKey && other.charId && typeof store?.creditCombatReward === "function") {
+                void store
+                  .creditCombatReward({
+                    accountKey: other.accountKey,
+                    serverId: room.serverId || "sukhothai",
+                    charId: other.charId,
+                    gold: monster.gold,
+                    exp: expGrant,
+                    bonusStones: lootRoll.bonusStones,
+                    bonusOptionStones: lootRoll.bonusOptionStones,
+                    bonusAntiBreak: lootRoll.bonusAntiBreak,
+                    monsterId: monster.id,
+                    idempotencyKey: `kill_${room.name}_${monster.id}_${tick}_${other.id}`,
+                  })
+                  .catch(() => {});
+              }
               other.send({
                 type: "loot",
                 monsterId: monster.id,
                 gold: monster.gold,
-                exp: Math.round(monster.exp * (sameParty ? partyExpMult : 1)),
+                exp: expGrant,
                 isMvp,
                 partyBonusPct: sameParty ? Math.round((partyExpMult - 1) * 100) : 0,
                 ...lootRoll,
@@ -823,6 +949,91 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
           }
           monster.dmgByConn = Object.create(null);
         }
+        return;
+      }
+
+      if (type === "create_party_dungeon") {
+        const srv = room.serverId || "sukhothai";
+        const instKey = `${srv}:inst_party_raid:${conn.partyId || conn.id}`;
+        let instRoom = rooms.get(instKey);
+        if (!instRoom) {
+          instRoom = {
+            name: `ดันเจี้ยนปาร์ตี้ #${instKey.slice(-6)}`,
+            serverId: srv,
+            mapId: "party_raid",
+            channelId: "instance",
+            isInstance: true,
+            leaderName: conn.name,
+            players: new Map(),
+            monsters: createRoomMonsters("party_raid"),
+          };
+          rooms.set(instKey, instRoom);
+        }
+        const partyIds = conn.partyId && parties.get(conn.partyId) ? [...parties.get(conn.partyId)] : [conn.id];
+        for (const pid of partyIds) {
+          const mConn = room.players.get(pid) || (pid === conn.id ? conn : null);
+          if (mConn) movePlayerToRoom(mConn, instRoom, 0, 22);
+        }
+        conn.send({ type: "party_dungeon_created", instanceId: instKey, room: instRoom.name, mapId: "party_raid" });
+        return;
+      }
+
+      if (type === "list_party_dungeons") {
+        const list = [];
+        for (const [k, r] of rooms.entries()) {
+          if (!r.isInstance || r.serverId !== room.serverId) continue;
+          list.push({
+            instanceId: k,
+            room: r.name,
+            leaderName: r.leaderName || "หัวหน้าปาร์ตี้",
+            players: r.players.size,
+            maxPlayers: 4,
+          });
+        }
+        conn.send({ type: "party_dungeons_list", dungeons: list });
+        return;
+      }
+
+      if (type === "join_party_dungeon") {
+        const instKey = String(msg.instanceId || "");
+        const instRoom = rooms.get(instKey);
+        if (!instRoom || !instRoom.isInstance) {
+          conn.send({ type: "error", code: "dungeon_not_found", message: "ไม่พบห้องดันเจี้ยนส่วนตัว" });
+          return;
+        }
+        if (instRoom.players.size >= 4) {
+          conn.send({ type: "error", code: "dungeon_full", message: "ห้องดันเจี้ยนเต็มแล้ว (สูงสุด 4 คน)" });
+          return;
+        }
+        movePlayerToRoom(conn, instRoom, 0, 22);
+        return;
+      }
+
+      if (type === "siege_capture") {
+        if (room.mapId !== "ayothaya_citadel") return;
+        const gName = sanitizeText(msg.guildName || conn.guildName, 24);
+        if (!gName) return;
+        if (now - conn.lastSiegePulseAt < 900) return;
+        const distThrone = Math.hypot(conn.x - 0, conn.z - -18);
+        if (distThrone > 12) return;
+        conn.lastSiegePulseAt = now;
+        if (guildSiege.capturingGuild && guildSiege.capturingGuild !== gName) {
+          guildSiege.captureProgress = Math.max(0, guildSiege.captureProgress - 20);
+          if (guildSiege.captureProgress === 0) guildSiege.capturingGuild = gName;
+        } else {
+          guildSiege.capturingGuild = gName;
+          guildSiege.captureProgress = Math.min(100, guildSiege.captureProgress + 20);
+        }
+        if (guildSiege.captureProgress >= 100) {
+          guildSiege.holderGuild = gName;
+          guildSiege.captureProgress = 0;
+          guildSiege.scores[gName] = (guildSiege.scores[gName] || 0) + 1;
+          broadcastAllRooms({
+            type: "marquee",
+            text: `🏰 สำนัก [${gName}] ยึดบัลลังก์ปราสาทอโยธยาสำเร็จ! (คะแนนสะสม ${guildSiege.scores[gName]})`,
+          });
+        }
+        broadcastAllRooms({ type: "siege_state", siege: getSiegeState() });
         return;
       }
 
@@ -1170,5 +1381,7 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
     stop() {
       clearInterval(interval);
     },
+
+    getSiegeState,
   };
 }
