@@ -90,6 +90,7 @@ function defaultState() {
     priceAlerts: [],
     ledger: [],
     idempotency: Object.create(null),
+    guilds: Object.create(null),
   };
 }
 
@@ -187,6 +188,10 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         pgPool = new Pool({ connectionString: databaseUrl });
         const schemaSql = fs.readFileSync(SCHEMA_SQL_PATH, "utf8");
         await pgPool.query(schemaSql);
+        const snapRes = await pgPool.query(`SELECT value_json FROM kv_snapshots WHERE snap_key = 'economy_state'`);
+        if (snapRes.rows?.[0]?.value_json && Object.keys(state.characters).length === 0) {
+          state = { ...defaultState(), ...snapRes.rows[0].value_json };
+        }
       } catch (err) {
         console.warn(`[economy-store] Postgres init skipped/fallback: ${err.message}`);
         pgPool = null;
@@ -297,6 +302,15 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
 
   function flushDisk() {
     atomicWriteJson(statePath, state);
+    if (pgPool) {
+      void pgPool
+        .query(
+          `INSERT INTO kv_snapshots (snap_key, value_json, updated_at) VALUES ('economy_state', $1::jsonb, NOW())
+           ON CONFLICT (snap_key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+          [JSON.stringify(state)],
+        )
+        .catch(() => {});
+    }
   }
 
   /**
@@ -888,6 +902,130 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         priceAlerts: state.priceAlerts.slice(0, 50),
         activeListings: state.listings.filter((l) => l.status === "active" && (!serverId || l.serverId === serverId)).length,
       };
+    },
+
+    async saveKvSnapshot(key, value) {
+      if (pgInitPromise) await pgInitPromise;
+      if (!pgPool) return false;
+      try {
+        await pgPool.query(
+          `INSERT INTO kv_snapshots (snap_key, value_json, updated_at) VALUES ($1, $2::jsonb, NOW())
+           ON CONFLICT (snap_key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+          [String(key), JSON.stringify(value)],
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    async loadKvSnapshot(key) {
+      if (pgInitPromise) await pgInitPromise;
+      if (!pgPool) return null;
+      try {
+        const r = await pgPool.query(`SELECT value_json FROM kv_snapshots WHERE snap_key = $1`, [String(key)]);
+        return r.rows?.[0]?.value_json ?? null;
+      } catch {
+        return null;
+      }
+    },
+
+    listGuilds(serverId = "sukhothai") {
+      if (!state.guilds) state.guilds = Object.create(null);
+      return Object.values(state.guilds)
+        .filter((g) => !serverId || g.serverId === serverId)
+        .map((g) => ({
+          id: g.id,
+          name: g.name,
+          motto: g.motto,
+          level: g.level,
+          exp: g.exp,
+          donatedGold: g.donatedGold,
+          leaderName: g.leaderName,
+          memberCount: Array.isArray(g.members) ? g.members.length : 0,
+          members: Array.isArray(g.members) ? [...g.members] : [],
+        }));
+    },
+
+    async createOnlineGuild({ serverId = "sukhothai", accountKey, memberName, name, motto }) {
+      return withTransaction(() => {
+        if (!state.guilds) state.guilds = Object.create(null);
+        const cleanName = String(name || "").trim().slice(0, 22);
+        if (cleanName.length < 2) throw createError(400, "ชื่อกิลด์ต้องยาวอย่างน้อย 2 ตัวอักษร");
+        const exists = Object.values(state.guilds).find(
+          (g) => g.serverId === serverId && g.name.toLowerCase() === cleanName.toLowerCase(),
+        );
+        if (exists) throw createError(409, "มีชื่อกิลด์นี้ในเซิร์ฟเวอร์แล้ว");
+        for (const g of Object.values(state.guilds)) {
+          if (g.serverId === serverId && Array.isArray(g.memberKeys) && g.memberKeys.includes(accountKey)) {
+            throw createError(400, `คุณสังกัดกิลด์ "${g.name}" อยู่แล้ว`);
+          }
+        }
+        const id = `guild_${crypto.randomBytes(6).toString("hex")}`;
+        const guild = {
+          id,
+          serverId,
+          name: cleanName,
+          motto: String(motto || "รวมพลังพิทักษ์บ้านศิลา").trim().slice(0, 48),
+          level: 1,
+          exp: 0,
+          donatedGold: 150,
+          leaderAccountKey: accountKey,
+          leaderName: memberName || "ผู้กล้า",
+          members: [memberName || "ผู้กล้า"],
+          memberKeys: [accountKey],
+        };
+        state.guilds[id] = guild;
+        return { ok: true, guild };
+      });
+    },
+
+    async joinOnlineGuild({ serverId = "sukhothai", guildId, accountKey, memberName }) {
+      return withTransaction(() => {
+        if (!state.guilds) state.guilds = Object.create(null);
+        const target = state.guilds[guildId];
+        if (!target || target.serverId !== serverId) throw createError(404, "ไม่พบกิลด์ที่ระบุ");
+        for (const g of Object.values(state.guilds)) {
+          if (g.serverId === serverId && Array.isArray(g.memberKeys) && g.memberKeys.includes(accountKey)) {
+            if (g.id === guildId) return { ok: true, guild: g };
+            throw createError(400, `กรุณาออกจากกิลด์ "${g.name}" ก่อน`);
+          }
+        }
+        if ((target.members?.length || 0) >= 30) throw createError(400, "กิลด์เต็มแล้ว (30/30)");
+        target.members.push(memberName || "ผู้กล้า");
+        target.memberKeys.push(accountKey);
+        return { ok: true, guild: target };
+      });
+    },
+
+    async donateOnlineGuild({ guildId, amount }) {
+      return withTransaction(() => {
+        if (!state.guilds || !state.guilds[guildId]) throw createError(404, "ไม่พบกิลด์");
+        const g = state.guilds[guildId];
+        const add = Math.max(50, Math.trunc(Number(amount || 0)));
+        g.donatedGold += add;
+        g.exp += add;
+        let leveledUp = false;
+        while (g.level < 5 && g.exp >= g.level * 300) {
+          g.exp -= g.level * 300;
+          g.level += 1;
+          leveledUp = true;
+        }
+        return { ok: true, guild: g, leveledUp };
+      });
+    },
+
+    async leaveOnlineGuild({ guildId, accountKey, memberName }) {
+      return withTransaction(() => {
+        if (!state.guilds || !state.guilds[guildId]) return { ok: true };
+        const g = state.guilds[guildId];
+        g.memberKeys = (g.memberKeys || []).filter((k) => k !== accountKey);
+        g.members = (g.members || []).filter((n) => n !== memberName);
+        if (g.memberKeys.length === 0) {
+          delete state.guilds[guildId];
+        }
+        return { ok: true };
+      });
     },
   };
 }

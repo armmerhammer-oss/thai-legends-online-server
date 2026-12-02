@@ -150,6 +150,7 @@ function readServerState() {
 
 function writeServerState(st) {
   atomicWriteJson(SERVER_STATE_PATH, st);
+  void store.saveKvSnapshot?.("server_state", st);
 }
 
 function readGmAudit() {
@@ -211,6 +212,7 @@ function readAccountsDb() {
 
 function writeAccountsDb(db) {
   atomicWriteJson(ACCOUNTS_PATH, db);
+  void store.saveKvSnapshot?.("accounts_db", db);
 }
 
 function checkAutoUnban(acc, db) {
@@ -2644,6 +2646,89 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ONLINE SHARED GUILDS
+  if (urlPath === "/api/guild/list" && req.method === "GET") {
+    const srv = String(reqUrlObj.searchParams.get("server_id") || "sukhothai").trim().toLowerCase();
+    jsonResponse(req, res, 200, { ok: true, guilds: store.listGuilds(srv) }, { "Cache-Control": "no-store" });
+    return;
+  }
+
+  if (urlPath === "/api/guild/create" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId } = resolveEconomyIds(bearer, body);
+      const out = await store.createOnlineGuild({
+        serverId,
+        accountKey: bearer.key,
+        memberName: String(body.member_name || bearer.acc.username || "ผู้กล้า"),
+        name: String(body.name || ""),
+        motto: String(body.motto || ""),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/guild/join" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId } = resolveEconomyIds(bearer, body);
+      const out = await store.joinOnlineGuild({
+        serverId,
+        guildId: String(body.guild_id || ""),
+        accountKey: bearer.key,
+        memberName: String(body.member_name || bearer.acc.username || "ผู้กล้า"),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/guild/donate" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const out = await store.donateOnlineGuild({
+        guildId: String(body.guild_id || ""),
+        amount: Number(body.amount || 100),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
+  if (urlPath === "/api/guild/leave" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const out = await store.leaveOnlineGuild({
+        guildId: String(body.guild_id || ""),
+        accountKey: bearer.key,
+        memberName: String(body.member_name || bearer.acc.username || ""),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
   // CHARACTER CLOUD SLOTS
   if (urlPath === "/api/characters" && req.method === "GET") {
     const db = readAccountsDb();
@@ -2816,14 +2901,24 @@ server.on("upgrade", (req, socket, head) => {
 
 const start = () =>
   new Promise((resolve) => {
-    startGodotServer();
-    server.listen(PORT, HOST, () => {
-      const addr = server.address();
-      const listenPort = typeof addr === "object" && addr ? addr.port : PORT;
-      console.log(`[gateway] Thai Legends Online GM & Auth Gateway listening on http://${HOST}:${listenPort}`);
-      console.log(`[gateway] Persistent Data Dir: ${DATA_DIR}`);
-      resolve({ port: listenPort, host: HOST });
-    });
+    void (async () => {
+      if (DATABASE_URL && !fs.existsSync(ACCOUNTS_PATH)) {
+        const snapAcc = await store.loadKvSnapshot?.("accounts_db");
+        if (snapAcc?.accounts) atomicWriteJson(ACCOUNTS_PATH, snapAcc);
+      }
+      if (DATABASE_URL && !fs.existsSync(SERVER_STATE_PATH)) {
+        const snapSt = await store.loadKvSnapshot?.("server_state");
+        if (snapSt && typeof snapSt === "object") atomicWriteJson(SERVER_STATE_PATH, snapSt);
+      }
+      startGodotServer();
+      server.listen(PORT, HOST, () => {
+        const addr = server.address();
+        const listenPort = typeof addr === "object" && addr ? addr.port : PORT;
+        console.log(`[gateway] Thai Legends Online GM & Auth Gateway listening on http://${HOST}:${listenPort}`);
+        console.log(`[gateway] Persistent Data Dir: ${DATA_DIR}`);
+        resolve({ port: listenPort, host: HOST });
+      });
+    })();
   });
 
 const stop = async () => {

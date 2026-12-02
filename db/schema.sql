@@ -181,3 +181,9 @@ CREATE TABLE IF NOT EXISTS economy_ledger (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_server_reason ON economy_ledger(server_id, reason_code, created_at);
+
+CREATE TABLE IF NOT EXISTS kv_snapshots (
+  snap_key TEXT PRIMARY KEY,
+  value_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

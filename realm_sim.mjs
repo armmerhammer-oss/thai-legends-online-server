@@ -186,11 +186,26 @@ function sanitizeText(raw, maxLen) {
     .slice(0, maxLen);
 }
 
+const VALID_FACTIONS = new Set(["neutral", "order", "chaos"]);
+const BOSS_LABELS = {
+  mini_golden_boar: "หมูป่าทองคำ (Mini Boss)",
+  mini_naga_matriarch: "นางพญานาคินี (Mini Boss)",
+  demon_buffalo: "อสูรกระบือเหล็ก (World Boss)",
+  yaksha_overlord: "ท้าวเวสสุวรรณยักษ์ (World Boss)",
+};
+const CANONICAL_BOSSES = [
+  { mapId: "bamboo_forest", monsterId: "mini_golden_boar_0", kind: "mini_golden_boar" },
+  { mapId: "mist_valley", monsterId: "mini_naga_matriarch_0", kind: "mini_naga_matriarch" },
+  { mapId: "mist_valley", monsterId: "boss_demon_buffalo", kind: "demon_buffalo" },
+  { mapId: "himmapan_temple", monsterId: "boss_yaksha_overlord", kind: "yaksha_overlord" },
+];
+
 export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
   const rooms = new Map();
   const activeAccountConns = new Map();
   const reconnectGrace = new Map();
   const parties = new Map();
+  const factionWarScore = { order: 0, chaos: 0 };
   let nextPlayerSeq = 1;
   let nextPartySeq = 1;
   let tick = 0;
@@ -255,6 +270,11 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
     yaw: Number(p.yaw.toFixed(3)),
     anim: p.anim,
     stallTitle: p.stallTitle || "",
+    faction: p.faction || "neutral",
+    level: Number(p.level || 1),
+    hp: Math.round(Number(p.hp || 100)),
+    maxHp: Math.round(Number(p.maxHp || 100)),
+    duelOpponentId: p.duelOpponentId || "",
   });
 
   const serializeMonster = (m) => ({
@@ -371,10 +391,43 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
     }
   };
 
+  const broadcastAllRooms = (payload) => {
+    for (const r of rooms.values()) {
+      broadcastRoom(r, payload);
+    }
+  };
+
+  const collectBossTimers = (now) => {
+    return CANONICAL_BOSSES.map((b) => {
+      let alive = true;
+      let remainingSec = 0;
+      for (const r of rooms.values()) {
+        if (r.mapId !== b.mapId) continue;
+        const found = r.monsters.find((m) => m.id === b.monsterId);
+        if (found) {
+          alive = !found.dead;
+          if (found.dead) {
+            const rem = Math.max(0, Math.ceil((found.respawnAt - now) / 1000));
+            remainingSec = Math.max(remainingSec, rem);
+          }
+        }
+      }
+      return {
+        mapId: b.mapId,
+        monsterId: b.monsterId,
+        kind: b.kind,
+        nameTh: BOSS_LABELS[b.kind] || b.kind,
+        alive,
+        remainingSec,
+      };
+    });
+  };
+
   const interval = setInterval(() => {
     tick += 1;
     const now = Date.now();
     const dt = 0.1;
+    const bossTimers = tick % 10 === 0 ? collectBossTimers(now) : null;
     for (const room of rooms.values()) {
       if (room.players.size === 0) continue;
       for (const m of room.monsters) {
@@ -388,6 +441,12 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
           m.aggroAlerted = false;
           m.targetId = null;
           m.hasWanderTarget = false;
+          if (m.isBoss) {
+            broadcastAllRooms({
+              type: "marquee",
+              text: `⚔ ${BOSS_LABELS[m.kind] || m.kind} จุติขึ้นแล้ว! รีบไปท้าทายชิงสมบัติระดับตำนาน!`,
+            });
+          }
         } else if (!m.dead) {
           stepMonsterAi(room, m, dt);
         }
@@ -395,7 +454,18 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
       const players = [];
       for (const p of room.players.values()) players.push(serializePlayer(p));
       const monsters = room.monsters.map(serializeMonster);
-      broadcastRoom(room, { type: "snap", tick, players, monsters });
+      if (bossTimers) {
+        broadcastRoom(room, {
+          type: "snap",
+          tick,
+          players,
+          monsters,
+          bossTimers,
+          factionWarScore: { ...factionWarScore },
+        });
+      } else {
+        broadcastRoom(room, { type: "snap", tick, players, monsters });
+      }
     }
   }, 100);
   if (typeof interval.unref === "function") interval.unref();
@@ -413,6 +483,12 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         accountKey: null,
         name: "ผู้กล้าบ้านศิลา",
         classId: "muaythai",
+        faction: "neutral",
+        level: 1,
+        hp: 100,
+        maxHp: 100,
+        duelOpponentId: "",
+        lastPvpHitAt: 0,
         x: 0,
         z: 2.5,
         yaw: Math.PI,
@@ -431,6 +507,21 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
       leaveCurrentParty(conn);
       if (!conn.room) return;
       const room = conn.room;
+      if (conn.duelOpponentId) {
+        const opp = room.players.get(conn.duelOpponentId);
+        if (opp) {
+          opp.duelOpponentId = "";
+          opp.send({
+            type: "duel_end",
+            winnerId: opp.id,
+            winnerName: opp.name,
+            loserId: conn.id,
+            loserName: conn.name,
+            reason: "disconnect",
+          });
+        }
+        conn.duelOpponentId = "";
+      }
       if (conn.accountKey) {
         if (activeAccountConns.get(conn.accountKey) === conn) {
           activeAccountConns.delete(conn.accountKey);
@@ -492,6 +583,11 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         const safeName = sanitizeText(msg.name, 18) || `ผู้กล้า #${conn.id.slice(2)}`;
         conn.name = safeName;
         conn.classId = VALID_CLASSES.has(msg.classId) ? msg.classId : "muaythai";
+        if (VALID_FACTIONS.has(msg.faction)) conn.faction = msg.faction;
+        if (Number.isFinite(Number(msg.level))) conn.level = Math.max(1, Math.min(120, Math.round(Number(msg.level))));
+        if (Number.isFinite(Number(msg.maxHp))) conn.maxHp = Math.max(50, Math.min(50000, Math.round(Number(msg.maxHp))));
+        if (Number.isFinite(Number(msg.hp))) conn.hp = Math.max(1, Math.min(conn.maxHp, Math.round(Number(msg.hp))));
+        else conn.hp = conn.maxHp;
         conn.lastMoveAt = now;
 
         const grace = conn.accountKey ? reconnectGrace.get(conn.accountKey) : null;
@@ -517,6 +613,8 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
           room: room.name,
           mapId: room.mapId,
           weeklyEvent: getWeeklyEventState(now),
+          bossTimers: collectBossTimers(now),
+          factionWarScore: { ...factionWarScore },
           players,
           monsters,
         });
@@ -799,6 +897,145 @@ export function createRealmSim({ verifyToken, readAccountsDb } = {}) {
         const text = sanitizeText(msg.text, 100);
         if (!guildName || !text) return;
         broadcastRoom(room, { type: "chat", from: `[กิลด์ ${guildName}] ${conn.name}`, text });
+        return;
+      }
+
+      if (type === "profile_sync") {
+        if (VALID_FACTIONS.has(msg.faction)) conn.faction = msg.faction;
+        if (Number.isFinite(Number(msg.level))) {
+          conn.level = Math.max(1, Math.min(120, Math.round(Number(msg.level))));
+        }
+        if (Number.isFinite(Number(msg.maxHp))) {
+          conn.maxHp = Math.max(50, Math.min(50000, Math.round(Number(msg.maxHp))));
+        }
+        if (Number.isFinite(Number(msg.hp))) {
+          conn.hp = Math.max(1, Math.min(conn.maxHp, Math.round(Number(msg.hp))));
+        }
+        return;
+      }
+
+      if (type === "duel_request") {
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || target === conn) return;
+        if (conn.duelOpponentId || target.duelOpponentId) {
+          conn.send({ type: "chat", from: "ระบบประลอง", text: "ผู้เล่นกำลังประลองอยู่กับผู้อื่น" });
+          return;
+        }
+        target.send({
+          type: "duel_invite",
+          fromId: conn.id,
+          fromName: conn.name,
+          fromLevel: conn.level,
+          fromClass: conn.classId,
+        });
+        return;
+      }
+
+      if (type === "duel_respond") {
+        const fromConn = room.players.get(String(msg.fromId || ""));
+        const accept = Boolean(msg.accept);
+        if (!fromConn || fromConn === conn) return;
+        if (!accept) {
+          fromConn.send({
+            type: "duel_end",
+            winnerId: "",
+            winnerName: "",
+            loserId: "",
+            loserName: "",
+            reason: "declined",
+            byName: conn.name,
+          });
+          return;
+        }
+        if (conn.duelOpponentId || fromConn.duelOpponentId) return;
+        conn.duelOpponentId = fromConn.id;
+        fromConn.duelOpponentId = conn.id;
+        conn.hp = conn.maxHp;
+        fromConn.hp = fromConn.maxHp;
+        const startPayload = {
+          type: "duel_start",
+          aId: fromConn.id,
+          aName: fromConn.name,
+          bId: conn.id,
+          bName: conn.name,
+        };
+        fromConn.send(startPayload);
+        conn.send(startPayload);
+        broadcastRoom(room, {
+          type: "chat",
+          from: "ลานประลอง",
+          text: `⚔ ${fromConn.name} เปิดศึกประลอง 1v1 กับ ${conn.name}!`,
+        });
+        return;
+      }
+
+      if (type === "pvp_hit") {
+        if (now - conn.lastPvpHitAt < 120) return;
+        conn.lastPvpHitAt = now;
+        const target = room.players.get(String(msg.targetId || ""));
+        if (!target || target === conn) return;
+        const isDuel = conn.duelOpponentId === target.id && target.duelOpponentId === conn.id;
+        const isFactionWar =
+          room.mapId === "faction_warground" &&
+          conn.faction !== "neutral" &&
+          target.faction !== "neutral" &&
+          conn.faction !== target.faction;
+        if (!isDuel && !isFactionWar) return;
+
+        const dist = Math.hypot(conn.x - target.x, conn.z - target.z);
+        if (dist > HIT_RANGE_CAP + 2) return;
+
+        const dmg = Math.max(1, Math.min(HIT_DAMAGE_CAP, Math.round(Number(msg.dmg) || 0)));
+        target.hp = Math.max(0, target.hp - dmg);
+        broadcastRoom(room, {
+          type: "pvp_damage",
+          attackerId: conn.id,
+          attackerName: conn.name,
+          targetId: target.id,
+          targetName: target.name,
+          dmg,
+          hp: target.hp,
+          maxHp: target.maxHp,
+          isCrit: Boolean(msg.isCrit),
+        });
+
+        if (target.hp <= 0) {
+          if (isDuel) {
+            conn.duelOpponentId = "";
+            target.duelOpponentId = "";
+            conn.hp = conn.maxHp;
+            target.hp = target.maxHp;
+            broadcastRoom(room, {
+              type: "duel_end",
+              winnerId: conn.id,
+              winnerName: conn.name,
+              loserId: target.id,
+              loserName: target.name,
+              reason: "ko",
+            });
+            broadcastRoom(room, {
+              type: "chat",
+              from: "ลานประลอง",
+              text: `🏆 ${conn.name} เอาชนะ ${target.name} ในศึกประลอง 1v1!`,
+            });
+          } else {
+            factionWarScore[conn.faction] = (factionWarScore[conn.faction] || 0) + 1;
+            target.hp = target.maxHp;
+            broadcastRoom(room, {
+              type: "pvp_kill",
+              killerId: conn.id,
+              killerName: conn.name,
+              killerFaction: conn.faction,
+              victimId: target.id,
+              victimName: target.name,
+              factionWarScore: { ...factionWarScore },
+            });
+            broadcastAllRooms({
+              type: "faction_war_score",
+              factionWarScore: { ...factionWarScore },
+            });
+          }
+        }
       }
     },
 
