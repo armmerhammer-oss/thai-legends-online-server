@@ -73,9 +73,54 @@ export const HIGH_CLASS_TITLES = {
   brahmin: { order: "สมเด็จพระมุนีพรหม (สุริยัน)", chaos: "ปุโรหิตอสูรโลหิต (จันทรา)" },
 };
 
+export const SERVER_MATERIAL_PRICES = {
+  monster_fang: 5,
+  boar_hide: 6,
+  bamboo_fur: 8,
+  viper_scale: 12,
+  wraith_cloth: 16,
+  yaksha_tusk: 22,
+  saming_claw: 28,
+  naga_slime: 32,
+  kinnaree_feather: 40,
+  guardian_shard: 50,
+  broken_relic_scrap: 18,
+  yaksha_core: 12,
+  iron_ore: 25,
+  iron_ingot: 140,
+  teak_log: 22,
+  teak_plank: 130,
+  gold_snakehead_fish: 32,
+  night_mystic_eel: 95,
+  himmapan_herb: 28,
+  buffalo_horn_shard: 220,
+  overlord_crown_shard: 380,
+};
+
+export const SERVER_JUNK_MAT_IDS = new Set([
+  "monster_fang",
+  "boar_hide",
+  "bamboo_fur",
+  "viper_scale",
+  "wraith_cloth",
+  "yaksha_tusk",
+  "saming_claw",
+  "naga_slime",
+  "kinnaree_feather",
+  "guardian_shard",
+  "broken_relic_scrap",
+]);
+
 export function expToNextForLevel(lvl) {
   const n = Math.max(1, Number(lvl || 1));
-  return Math.round(140 + (n - 1) * 95 + Math.pow(n - 1, 2.35) * 32);
+  const base = 140 + (n - 1) * 95 + Math.pow(n - 1, 2.35) * 32;
+  let midLateMult = 1.0;
+  if (n > 15 && n <= 30) {
+    midLateMult = 1.25 + (n - 15) * 0.025;
+  } else if (n > 30) {
+    midLateMult = 1.625 + (n - 30) * 0.04;
+  }
+  return Math.round(base * midLateMult);
 }
 
 function defaultState() {
@@ -257,7 +302,7 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         towerFloor: 1,
         mentorId: "",
         presets: { active: "farm", farm: {}, boss: {} },
-        materials: {},
+        materials: { teak_plank: 1, iron_ingot: 1 },
         consumables: {
           hpPotions: 3,
           mpPotions: 2,
@@ -386,7 +431,7 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         const ent = ensureEnt(accountKey, serverId);
         const ch = ensureChar(accountKey, serverId, charId, defaults);
         const items = Object.values(state.items).filter(
-          (i) => i.ownerCharId === ch.charId && i.state !== "destroyed",
+          (i) => i.ownerCharId === ch.charId && i.state !== "destroyed" && i.state !== "sold",
         );
         return {
           ok: true,
@@ -478,7 +523,12 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         for (const [k, q] of Object.entries(gained)) {
           ch.materials[k] = (ch.materials[k] || 0) + q;
         }
-        return { ok: true, energy: ch.energy, maxEnergy, gained, materials: ch.materials, gold: ch.gold };
+        let bonusStones = 0;
+        if (skillId === "mining" && Math.random() < 0.08) {
+          ch.consumables.enhanceStones = Number(ch.consumables.enhanceStones || 0) + 1;
+          bonusStones = 1;
+        }
+        return { ok: true, energy: ch.energy, maxEnergy, gained, bonusStones, materials: ch.materials, consumables: ch.consumables, gold: ch.gold };
       });
     },
 
@@ -652,6 +702,63 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
         }
         appendLedger({ idempotencyKey, serverId, accountKey, charId: ch.charId, reasonCode: `npc_buy_${itemId}`, deltaGold: -totalCost, balanceAfterGold: ch.gold });
         return { ok: true, gold: ch.gold, consumables: ch.consumables, akomPoints: ch.akomPoints };
+      }, { idempotencyKey });
+    },
+
+    async npcSell({ accountKey, serverId = "sukhothai", charId, itemUid = "", materialId = "", qty = 1, sellAllJunk = false, idempotencyKey }) {
+      return withTransaction(({ ensureChar, appendLedger }) => {
+        const ch = ensureChar(accountKey, serverId, charId);
+        let soldGold = 0;
+        let soldItemUid = "";
+
+        if (itemUid) {
+          const item = state.items[itemUid];
+          if (!item || item.ownerCharId !== ch.charId || item.state !== "bag") {
+            throw createError(404, "ไม่พบไอเทมในกระเป๋าที่ต้องการขาย");
+          }
+          const catalogPrice = Number(SERVER_ITEM_CATALOG[item.templateId]?.price || 80);
+          const enhMult = 1 + Number(item.enhanceLevel || 0) * 0.15;
+          soldGold = Math.max(10, Math.round(catalogPrice * 0.45 * enhMult));
+          item.state = "sold";
+          soldItemUid = item.uid;
+        } else if (sellAllJunk) {
+          for (const matId of SERVER_JUNK_MAT_IDS) {
+            const owned = Math.max(0, Math.trunc(Number(ch.materials[matId] || 0)));
+            if (owned > 0) {
+              const unitPrice = Number(SERVER_MATERIAL_PRICES[matId] || 5);
+              soldGold += unitPrice * owned;
+              delete ch.materials[matId];
+            }
+          }
+          if (soldGold <= 0) throw createError(400, "ไม่มีขยะมอนสเตอร์ในกระเป๋าให้ขาย");
+        } else if (materialId) {
+          const unitPrice = Number(SERVER_MATERIAL_PRICES[materialId] || 0);
+          if (!unitPrice) throw createError(404, "ไม่พบชนิดวัตถุดิบนี้");
+          const owned = Math.max(0, Math.trunc(Number(ch.materials[materialId] || 0)));
+          const sellCount = Math.max(1, Math.min(owned, Math.trunc(Number(qty || 1))));
+          if (owned < sellCount || sellCount <= 0) throw createError(400, "วัตถุดิบไม่พอขาย");
+          soldGold = unitPrice * sellCount;
+          ch.materials[materialId] = owned - sellCount;
+          if (ch.materials[materialId] <= 0) delete ch.materials[materialId];
+        } else {
+          throw createError(400, "กรุณาระบุไอเทมหรือวัตถุดิบที่ต้องการขาย");
+        }
+
+        ch.gold = Math.max(0, Number(ch.gold || 0) + soldGold);
+        appendLedger({
+          idempotencyKey,
+          serverId,
+          accountKey,
+          charId: ch.charId,
+          reasonCode: itemUid ? "npc_sell_item" : sellAllJunk ? "npc_sell_all_junk" : `npc_sell_mat_${materialId}`,
+          deltaGold: soldGold,
+          balanceAfterGold: ch.gold,
+          meta: { itemUid, materialId, sellAllJunk },
+        });
+        const items = Object.values(state.items).filter(
+          (i) => i.ownerCharId === ch.charId && i.state !== "destroyed" && i.state !== "sold",
+        );
+        return { ok: true, soldGold, soldItemUid, gold: ch.gold, materials: ch.materials, items };
       }, { idempotencyKey });
     },
 
@@ -1098,7 +1205,19 @@ export function createEconomyStore({ dataDir, databaseUrl = "" } = {}) {
       return withTransaction(
         ({ ensureChar, appendLedger }) => {
           const ch = ensureChar(accountKey, serverId, charId);
-          const goldAdd = Math.max(0, Math.round(Number(gold) || 0));
+          const rawGold = Math.max(0, Math.round(Number(gold) || 0));
+          const thDate = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+          if (ch.dailyMobGoldDate !== thDate) {
+            ch.dailyMobGoldDate = thDate;
+            ch.dailyMobGoldEarned = 0;
+          }
+          const earnedToday = Number(ch.dailyMobGoldEarned || 0);
+          let goldMult = 1.0;
+          if (earnedToday >= 120_000) goldMult = 0.1;
+          else if (earnedToday >= 60_000) goldMult = 0.3;
+          const goldAdd = rawGold > 0 ? Math.max(1, Math.round(rawGold * goldMult)) : 0;
+          ch.dailyMobGoldEarned = earnedToday + goldAdd;
+
           const expAdd = Math.max(0, Math.round(Number(exp) || 0));
           const stonesAdd = Math.max(0, Math.trunc(Number(bonusStones) || 0));
           const optAdd = Math.max(0, Math.trunc(Number(bonusOptionStones) || 0));

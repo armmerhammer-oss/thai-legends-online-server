@@ -71,7 +71,9 @@ export function handleRealmUpgrade(req, socket, head, sim) {
     sim.detach(conn);
   };
 
-  const conn = sim.attach(sendJson, closeConn);
+  const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  const clientIp = fwd || String(req.socket?.remoteAddress || "unknown");
+  const conn = sim.attach(sendJson, closeConn, clientIp);
 
   const processBuffer = () => {
     while (buffer.length >= 2 && !closed) {

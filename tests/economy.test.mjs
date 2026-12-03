@@ -462,3 +462,102 @@ test("Direct Trade 5% tax & cancel rollback, +6 Enhance break vs Anti-Break, Cod
   assert.equal(wdGold.json.sharedGold, 300);
   assert.equal(wdGold.json.charGold, 1700);
 });
+
+test("gather skillId, npc-sell, combat daily diminishing returns, loot odds, and per-IP 2-conn cap", async (t) => {
+  const { app, api } = await startTempGateway(t);
+  const { rollServerLoot } = await import("../realm_sim.mjs");
+
+  const u = await api("/api/auth/register", {
+    method: "POST",
+    body: { username: "eco_cap_user", password: "secret1234", email: "eco_cap@example.com" },
+  });
+  assert.equal(u.status, 201);
+  await api("/api/auth/verify-otp", {
+    method: "POST",
+    token: u.json.token,
+    body: { code: u.json.dev_otp },
+  });
+  const stRes = await api("/api/economy/state?server_id=sukhothai", { token: u.json.token });
+  const charId = stRes.json.character.charId;
+
+  // 1. Gather passes skillId and increments iron_ore
+  const gRes = await api("/api/economy/gather", {
+    method: "POST",
+    token: u.json.token,
+    body: { server_id: "sukhothai", char_id: charId, skillId: "mining" },
+  });
+  assert.equal(gRes.status, 200);
+  assert.equal(gRes.json.gained.iron_ore, 2);
+  assert.equal(gRes.json.materials.iron_ore, 2);
+
+  // 2. NPC-sell material credits authoritative gold
+  const goldBeforeSell = gRes.json.gold;
+  const sellRes = await api("/api/economy/npc-sell", {
+    method: "POST",
+    token: u.json.token,
+    body: { server_id: "sukhothai", char_id: charId, materialId: "iron_ore", qty: 1 },
+  });
+  assert.equal(sellRes.status, 200);
+  assert.equal(sellRes.json.soldGold, 25);
+  assert.equal(sellRes.json.gold, goldBeforeSell + 25);
+  assert.equal(sellRes.json.materials.iron_ore, 1);
+
+  // 3. Daily mob gold diminishing returns: >=60k -> 30%, >=120k -> 10%
+  const c1 = await app.store.creditCombatReward({ accountKey: "eco_cap_user", serverId: "sukhothai", charId, gold: 60000, exp: 100 });
+  const c2 = await app.store.creditCombatReward({ accountKey: "eco_cap_user", serverId: "sukhothai", charId, gold: 1000, exp: 100 });
+  assert.equal(c2.gold - c1.gold, 300);
+  const c3 = await app.store.creditCombatReward({ accountKey: "eco_cap_user", serverId: "sukhothai", charId, gold: 200000, exp: 100 });
+  const c4 = await app.store.creditCombatReward({ accountKey: "eco_cap_user", serverId: "sukhothai", charId, gold: 1000, exp: 100 });
+  assert.equal(c4.gold - c3.gold, 100);
+
+  // 4. rollServerLoot tightened rates
+  const mobLoot = rollServerLoot({ isBoss: false }, false, () => 0.05);
+  assert.equal(mobLoot.bonusStones, 0);
+  assert.equal(mobLoot.bonusAntiBreak, 0);
+  const bossLootNoAnti = rollServerLoot({ isBoss: true, bossPhase: 3, kind: "yaksha_overlord" }, true, () => 0.10);
+  assert.equal(bossLootNoAnti.bonusAntiBreak, 0);
+
+  // 5. Per-IP 2-connection limit
+  const ipDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlo-gw-ip-"));
+  const ipApp = createGatewayApp({
+    dataDir: ipDir,
+    port: 0,
+    host: "127.0.0.1",
+    adminKey: "test-admin-secret-key",
+    exposeTestOtp: true,
+    disableRateLimit: true,
+    disableIpLimit: false,
+    maxConnsPerIp: 2,
+    spawnGodot: "0",
+  });
+  const { port: ipPort } = await ipApp.start();
+  const wsList = [];
+  t.after(async () => {
+    for (const w of wsList) {
+      try { w.close(); } catch {}
+    }
+    await ipApp.stop();
+    try { fs.rmSync(ipDir, { recursive: true, force: true }); } catch {}
+  });
+
+  const openWs = () => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${ipPort}/ws/realm`);
+    wsList.push(ws);
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", reject, { once: true });
+  });
+  await openWs();
+  await openWs();
+
+  const thirdErr = await new Promise((resolve, reject) => {
+    const ws3 = new WebSocket(`ws://127.0.0.1:${ipPort}/ws/realm`);
+    wsList.push(ws3);
+    ws3.addEventListener("message", (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.type === "error") resolve(m);
+    });
+    ws3.addEventListener("error", reject, { once: true });
+    setTimeout(() => reject(new Error("timeout waiting for ip_connection_limit")), 3000);
+  });
+  assert.equal(thirdErr.code, "ip_connection_limit");
+});

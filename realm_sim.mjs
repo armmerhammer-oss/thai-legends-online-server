@@ -104,27 +104,27 @@ export function getWeeklyEventState(nowMs = Date.now()) {
 }
 
 const MONSTER_STATS = {
-  wild_boar: { maxHp: 180, gold: 14, exp: 45, respawnSec: 7.0, aggroType: "passive", aggroRange: 8.5, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
-  bamboo_monkey: { maxHp: 360, gold: 24, exp: 92, respawnSec: 8.0, aggroType: "passive", aggroRange: 8.5, packLinkRadius: 0, moveSpeed: 4.8, isBoss: false },
-  forest_viper: { maxHp: 640, gold: 38, exp: 165, respawnSec: 8.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.9, isBoss: false },
-  iron_boar: { maxHp: 980, gold: 52, exp: 250, respawnSec: 9.5, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
-  mini_golden_boar: { maxHp: 4200, gold: 220, exp: 880, respawnSec: 300, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
-  mist_wraith: { maxHp: 1280, gold: 68, exp: 340, respawnSec: 9.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.5, isBoss: false },
-  forest_yaksha: { maxHp: 1850, gold: 95, exp: 490, respawnSec: 10.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
-  silver_fang_fiend: { maxHp: 2750, gold: 135, exp: 720, respawnSec: 10.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 5.0, isBoss: false },
-  swamp_naga_spawn: { maxHp: 3800, gold: 175, exp: 980, respawnSec: 11.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
-  demon_buffalo: { maxHp: 24000, gold: 1200, exp: 4800, respawnSec: 900, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
-  crimson_yaksha: { maxHp: 5400, gold: 240, exp: 1450, respawnSec: 11.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
-  shadow_kinnaree: { maxHp: 7100, gold: 310, exp: 1950, respawnSec: 11.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.8, isBoss: false },
-  temple_guardian: { maxHp: 9500, gold: 390, exp: 2600, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
-  mini_naga_matriarch: { maxHp: 28000, gold: 1800, exp: 7200, respawnSec: 600, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
-  yaksha_overlord: { maxHp: 68000, gold: 4200, exp: 18500, respawnSec: 1800, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
-  cavern_naga_lancer: { maxHp: 13500, gold: 520, exp: 3800, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 12.0, packLinkRadius: 0, moveSpeed: 4.9, isBoss: false },
-  abyssal_serpent: { maxHp: 18500, gold: 680, exp: 5200, respawnSec: 13.0, aggroType: "pack_link", aggroRange: 12.0, packLinkRadius: 16.5, moveSpeed: 5.0, isBoss: false },
-  naga_emperor: { maxHp: 96000, gold: 6500, exp: 28000, respawnSec: 1800, aggroType: "aggressive", aggroRange: 16.0, packLinkRadius: 0, moveSpeed: 4.6, isBoss: true },
-  citadel_warlord: { maxHp: 26000, gold: 920, exp: 7600, respawnSec: 14.0, aggroType: "aggressive", aggroRange: 12.5, packLinkRadius: 0, moveSpeed: 4.6, isBoss: false },
-  royal_golem: { maxHp: 34000, gold: 1250, exp: 10200, respawnSec: 15.0, aggroType: "aggressive", aggroRange: 12.5, packLinkRadius: 0, moveSpeed: 4.0, isBoss: false },
-  ayothaya_sovereign: { maxHp: 145000, gold: 11000, exp: 45000, respawnSec: 2400, aggroType: "aggressive", aggroRange: 16.0, packLinkRadius: 0, moveSpeed: 4.7, isBoss: true },
+  wild_boar: { maxHp: 180, gold: 5, exp: 45, respawnSec: 7.0, aggroType: "passive", aggroRange: 8.5, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
+  bamboo_monkey: { maxHp: 360, gold: 8, exp: 92, respawnSec: 8.0, aggroType: "passive", aggroRange: 8.5, packLinkRadius: 0, moveSpeed: 4.8, isBoss: false },
+  forest_viper: { maxHp: 640, gold: 13, exp: 165, respawnSec: 8.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.9, isBoss: false },
+  iron_boar: { maxHp: 980, gold: 18, exp: 250, respawnSec: 9.5, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  mini_golden_boar: { maxHp: 4200, gold: 85, exp: 880, respawnSec: 300, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  mist_wraith: { maxHp: 1280, gold: 22, exp: 340, respawnSec: 9.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.5, isBoss: false },
+  forest_yaksha: { maxHp: 1850, gold: 30, exp: 490, respawnSec: 10.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  silver_fang_fiend: { maxHp: 2750, gold: 42, exp: 720, respawnSec: 10.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 5.0, isBoss: false },
+  swamp_naga_spawn: { maxHp: 3800, gold: 54, exp: 980, respawnSec: 11.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  demon_buffalo: { maxHp: 24000, gold: 420, exp: 4800, respawnSec: 900, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  crimson_yaksha: { maxHp: 5400, gold: 72, exp: 1450, respawnSec: 11.0, aggroType: "pack_link", aggroRange: 11.0, packLinkRadius: 16.5, moveSpeed: 4.2, isBoss: false },
+  shadow_kinnaree: { maxHp: 7100, gold: 92, exp: 1950, respawnSec: 11.5, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.8, isBoss: false },
+  temple_guardian: { maxHp: 9500, gold: 115, exp: 2600, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 11.0, packLinkRadius: 0, moveSpeed: 4.2, isBoss: false },
+  mini_naga_matriarch: { maxHp: 28000, gold: 650, exp: 7200, respawnSec: 600, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  yaksha_overlord: { maxHp: 68000, gold: 1500, exp: 18500, respawnSec: 1800, aggroType: "aggressive", aggroRange: 15.0, packLinkRadius: 0, moveSpeed: 4.4, isBoss: true },
+  cavern_naga_lancer: { maxHp: 13500, gold: 155, exp: 3800, respawnSec: 12.0, aggroType: "aggressive", aggroRange: 12.0, packLinkRadius: 0, moveSpeed: 4.9, isBoss: false },
+  abyssal_serpent: { maxHp: 18500, gold: 205, exp: 5200, respawnSec: 13.0, aggroType: "pack_link", aggroRange: 12.0, packLinkRadius: 16.5, moveSpeed: 5.0, isBoss: false },
+  naga_emperor: { maxHp: 96000, gold: 2200, exp: 28000, respawnSec: 1800, aggroType: "aggressive", aggroRange: 16.0, packLinkRadius: 0, moveSpeed: 4.6, isBoss: true },
+  citadel_warlord: { maxHp: 26000, gold: 270, exp: 7600, respawnSec: 14.0, aggroType: "aggressive", aggroRange: 12.5, packLinkRadius: 0, moveSpeed: 4.6, isBoss: false },
+  royal_golem: { maxHp: 34000, gold: 360, exp: 10200, respawnSec: 15.0, aggroType: "aggressive", aggroRange: 12.5, packLinkRadius: 0, moveSpeed: 4.0, isBoss: false },
+  ayothaya_sovereign: { maxHp: 145000, gold: 3800, exp: 45000, respawnSec: 2400, aggroType: "aggressive", aggroRange: 16.0, packLinkRadius: 0, moveSpeed: 4.7, isBoss: true },
 };
 
 const MAP_MONSTER_SPAWNS = {
@@ -270,17 +270,17 @@ export function computeServerHitDamage(conn, requestedDmg, skillSlotRaw, now = D
 export function rollServerLoot(monster, isMvp = false, rng = Math.random) {
   if (!monster?.isBoss) {
     return {
-      bonusStones: rng() < 0.08 ? 1 : 0,
+      bonusStones: rng() < 0.025 ? 1 : 0,
       bonusOptionStones: 0,
       bonusAntiBreak: 0,
     };
   }
   const phase = Number(monster.bossPhase || 1);
-  const isWorldBoss = monster.kind === "yaksha_overlord" || monster.kind === "demon_buffalo";
+  const isWorldBoss = monster.kind === "yaksha_overlord" || monster.kind === "demon_buffalo" || monster.kind === "naga_emperor" || monster.kind === "ayothaya_sovereign";
   return {
     bonusStones: (phase >= 3 ? 2 : 1) + (isMvp ? 1 : 0),
-    bonusOptionStones: isWorldBoss ? 1 : rng() < 0.5 ? 1 : 0,
-    bonusAntiBreak: phase >= 3 ? 1 : isMvp && rng() < 0.5 ? 1 : 0,
+    bonusOptionStones: isWorldBoss && isMvp ? 1 : rng() < 0.25 ? 1 : 0,
+    bonusAntiBreak: isWorldBoss && isMvp && rng() < 0.04 ? 1 : 0,
   };
 }
 
@@ -309,9 +309,10 @@ const CANONICAL_BOSSES = [
   { mapId: "ayothaya_citadel", monsterId: "boss_ayothaya_sovereign", kind: "ayothaya_sovereign" },
 ];
 
-export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
+export function createRealmSim({ verifyToken, readAccountsDb, store, maxConnsPerIp = 2, disableIpLimit = false } = {}) {
   const rooms = new Map();
   const activeAccountConns = new Map();
+  const ipConns = new Map();
   const reconnectGrace = new Map();
   const parties = new Map();
   const factionWarScore = { order: 0, chaos: 0 };
@@ -648,11 +649,14 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
 
   return {
     rooms,
-    attach(send, close) {
-      return {
+    attach(send, close, ip = "unknown") {
+      const conn = {
         id: `p_${nextPlayerSeq++}`,
         send,
         close,
+        ip: String(ip || "unknown"),
+        ipTracked: false,
+        rejectedByIpLimit: false,
         joined: false,
         room: null,
         partyId: null,
@@ -684,10 +688,44 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
         hitCountInWindow: 0,
         skillLastCastAt: Object.create(null),
       };
+
+      if (!disableIpLimit && maxConnsPerIp > 0 && conn.ip && conn.ip !== "unknown") {
+        let set = ipConns.get(conn.ip);
+        if (set && set.size >= maxConnsPerIp) {
+          conn.rejectedByIpLimit = true;
+          queueMicrotask(() => {
+            try {
+              send({
+                type: "error",
+                code: "ip_connection_limit",
+                message: `จำกัดสูงสุด ${maxConnsPerIp} จอต่อ 1 IP เพื่อป้องกันการฟาร์มบอท`,
+              });
+              close(4008);
+            } catch {}
+          });
+          return conn;
+        }
+        if (!set) {
+          set = new Set();
+          ipConns.set(conn.ip, set);
+        }
+        set.add(conn);
+        conn.ipTracked = true;
+      }
+
+      return conn;
     },
 
     detach(conn) {
       if (!conn) return;
+      if (conn.ipTracked && conn.ip) {
+        const set = ipConns.get(conn.ip);
+        if (set) {
+          set.delete(conn);
+          if (set.size === 0) ipConns.delete(conn.ip);
+        }
+        conn.ipTracked = false;
+      }
       leaveCurrentParty(conn);
       if (!conn.room) return;
       const room = conn.room;
@@ -724,6 +762,7 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
     },
 
     onMessage(conn, msg) {
+      if (!conn || conn.rejectedByIpLimit) return;
       const now = Date.now();
       const type = String(msg.type || "");
 
@@ -937,7 +976,7 @@ export function createRealmSim({ verifyToken, readAccountsDb, store } = {}) {
             const sameParty = Boolean(conn.partyId && other.partyId === conn.partyId && pDist <= PARTY_LOOT_RADIUS);
             const qualifies = sameParty || (monster.isBoss ? dealtPct >= 0.02 || other.id === conn.id : pDist <= LOOT_RADIUS);
             if (qualifies) {
-              const isMvp = other.id === mvpId;
+              const isMvp = Boolean(monster.isBoss) && other.id === mvpId;
               const lootRoll = rollServerLoot(monster, isMvp);
               const expGrant = Math.round(monster.exp * (sameParty ? partyExpMult : 1));
               if (other.accountKey && other.charId && typeof store?.creditCombatReward === "function") {

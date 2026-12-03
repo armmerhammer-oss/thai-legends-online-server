@@ -2030,7 +2030,13 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const { serverId, charId } = resolveEconomyIds(bearer, body);
-      const out = await store.gatherLifeSkill({ accountKey: bearer.key, serverId, charId, kind: body.kind });
+      const out = await store.gatherLifeSkill({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        skillId: String(body.skillId || body.skill_id || body.kind || ""),
+        isNightTime: Boolean(body.isNightTime ?? body.is_night_time),
+      });
       jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
     } catch (err) {
       jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
@@ -2151,6 +2157,30 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (urlPath === "/api/economy/npc-sell" && req.method === "POST") {
+    const db = readAccountsDb();
+    const bearer = requireBearer(req, res, db);
+    if (!bearer) return;
+    try {
+      const body = await readJsonBody(req);
+      const { serverId, charId } = resolveEconomyIds(bearer, body);
+      const out = await store.npcSell({
+        accountKey: bearer.key,
+        serverId,
+        charId,
+        itemUid: body.itemUid ? String(body.itemUid) : body.item_uid ? String(body.item_uid) : "",
+        materialId: body.materialId ? String(body.materialId) : body.material_id ? String(body.material_id) : "",
+        qty: Number(body.qty || 1),
+        sellAllJunk: Boolean(body.sellAllJunk ?? body.sell_all_junk),
+        idempotencyKey: getIdempotencyKey(req, body),
+      });
+      jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
+    } catch (err) {
+      jsonResponse(req, res, err.status || 400, { ok: false, error: err.message, code: err.code }, { "Cache-Control": "no-store" });
+    }
+    return;
+  }
+
   if (urlPath === "/api/economy/reset-build" && req.method === "POST") {
     const db = readAccountsDb();
     const bearer = requireBearer(req, res, db);
@@ -2183,7 +2213,7 @@ const server = http.createServer(async (req, res) => {
         accountKey: bearer.key,
         serverId,
         charId,
-        mode: String(body.mode || "spot"),
+        mode: String(body.mode || "here"),
         idempotencyKey: getIdempotencyKey(req, body),
       });
       jsonResponse(req, res, 200, out, { "Cache-Control": "no-store" });
@@ -3021,7 +3051,13 @@ const server = http.createServer(async (req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
-const realmSim = createRealmSim({ verifyToken, readAccountsDb, store });
+const realmSim = createRealmSim({
+  verifyToken,
+  readAccountsDb,
+  store,
+  disableIpLimit: Boolean(options.disableIpLimit ?? options.disableRateLimit),
+  maxConnsPerIp: Number(options.maxConnsPerIp ?? 2),
+});
 
 server.on("upgrade", (req, socket, head) => {
   const reqUrl = String(req.url || "/");
